@@ -1,0 +1,58 @@
+plugins {
+    id 'com.android.application'
+}
+
+// Release signing material is supplied out of band and never committed:
+// set LACUNA_STORE_FILE / LACUNA_STORE_PASSWORD / LACUNA_KEY_ALIAS / LACUNA_KEY_PASSWORD
+// in ~/.gradle/gradle.properties, as environment-backed CI secrets, or as -P flags.
+// Without them the release variant still assembles, but unsigned.
+def signingKeys = ['LACUNA_STORE_FILE', 'LACUNA_STORE_PASSWORD', 'LACUNA_KEY_ALIAS', 'LACUNA_KEY_PASSWORD']
+def signingValues = signingKeys.collectEntries { [(it): project.findProperty(it)] }
+def hasReleaseSigning = signingValues.values().every { it != null && !it.toString().isEmpty() }
+
+android {
+    namespace 'app.lacuna'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'app.lacuna'
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName '1.0.0'
+    }
+
+    // The web app is the single source of truth: it is packaged as-is.
+    sourceSets.main.assets.srcDirs = ['../../web']
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            release {
+                storeFile file(signingValues['LACUNA_STORE_FILE'])
+                storePassword signingValues['LACUNA_STORE_PASSWORD']
+                keyAlias signingValues['LACUNA_KEY_ALIAS']
+                keyPassword signingValues['LACUNA_KEY_PASSWORD']
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (hasReleaseSigning) signingConfig signingConfigs.findByName('release')
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+tasks.register('verifyReleaseSigning') {
+    doLast {
+        if (!hasReleaseSigning) {
+            throw new GradleException('Release signing is not configured; refusing to treat this build as releasable.')
+        }
+    }
+}

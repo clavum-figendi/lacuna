@@ -1,0 +1,624 @@
+'use strict';
+(() => {
+  const DAY = 864e5, INTERVALS = [1, 10, 30, 180], TIERS = [100, 500, 1000, 2000, 3000, 5000];
+  const KEY = 'lacuna.v1', TATOEBA = 'https://tatoeba.org', LIST_LIMIT = 60;
+  const defaults = () => ({
+    lang: 'spa', mode: 'mc', skill: 'vocab', round: 10, goal: 100, autoplay: true, rate: 1, theme: 'auto',
+    translation: 'always', lenient: false, sfx: true, intro: true, voices: {}, last: {}, langs: {},
+  });
+  const TYPES = defaults();
+  const BADGES = [
+    ['first', 'First gap filled', 'Answer one sentence correctly', (P) => P.right >= 1],
+    ['goal', 'Goal getter', 'Reach 100 points in one day', (P) => Math.max(0, ...Object.values(P.days)) >= 100],
+    ['streak3', 'Three in a row', 'Play 3 days running', (P) => streak(P.days) >= 3],
+    ['streak7', 'Full week', 'Play 7 days running', (P) => streak(P.days) >= 7],
+    ['streak30', 'Habit formed', 'Play 30 days running', (P) => streak(P.days) >= 30],
+    ['perfect', 'Clean sheet', 'Finish a round of 10 or more without a miss', (P) => P.perfect >= 1],
+    ['typist', 'Typist', 'Type 50 correct answers', (P) => P.typed >= 50],
+    ['seen100', 'Collector', 'Play 100 different sentences', (P) => Object.keys(P.p).length >= 100],
+    ['seen1000', 'Librarian', 'Play 1,000 different sentences', (P) => Object.keys(P.p).length >= 1000],
+    ['master10', 'Sticking', 'Master 10 sentences', (P) => masteredCount(P) >= 10],
+    ['master100', 'Deep roots', 'Master 100 sentences', (P) => masteredCount(P) >= 100],
+    ['level5', 'Level 5', 'Reach level 5', (P) => levelOf(P.score) >= 5],
+    ['level10', 'Level 10', 'Reach level 10', (P) => levelOf(P.score) >= 10],
+  ];
+  const native = window.LacunaNative, synth = window.speechSynthesis, hostTheme = document.documentElement.dataset.theme;
+  const view = document.getElementById('view'), toastEl = document.getElementById('toast'), player = new Audio();
+
+  let state = load(), langs, meta, deck, byId, words, wordAt, accents, collections, round = null, q = null;
+  let cloud = null, audioCtx, toastTimer, browse = { text: '', filter: 'played' };
+
+  // ---------- helpers ----------
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+  const fmt = (n) => n.toLocaleString('en');
+  const pct = (a, b) => (b ? Math.min(100, (100 * a) / b) : 0);
+  const plural = (n, w) => `${fmt(n)} ${w}${n === 1 ? '' : 's'}`;
+  const norm = (s) => s.normalize('NFC').toLocaleLowerCase().replace(/[’`´]/g, "'").trim();
+  const fold = (s) => norm(s).normalize('NFD').replace(/\p{M}/gu, '');
+  const key = (s) => (state.lenient ? fold(s) : norm(s));
+  const today = () => Math.floor((Date.now() - new Date().getTimezoneOffset() * 6e4) / DAY);
+  const levelOf = (score) => Math.floor(Math.sqrt(score / 100)) + 1;
+  const levelFloor = (level) => 100 * (level - 1) ** 2;
+  const wordOf = (r) => r[1].substr(r[3], r[4]);
+  const canSpeak = () => !!(native || synth || cloud);
+  const prog = () => {
+    const P = (state.langs[state.lang] ??= {});
+    return Object.assign(P, { p: {}, fav: {}, score: 0, days: {}, seen: 0, right: 0, typed: 0, perfect: 0, badges: [], ...P });
+  };
+
+  function load() {
+    try { return { ...defaults(), ...JSON.parse(localStorage.getItem(KEY)) }; } catch { return defaults(); }
+  }
+  function save() {
+    try { localStorage.setItem(KEY, JSON.stringify(state)); } catch { /* storage unavailable: progress lasts for this visit */ }
+  }
+  function shuffle(a) {
+    for (let i = a.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [a[i], a[j]] = [a[j], a[i]];
+    }
+    return a;
+  }
+  function streak(days) {
+    let d = today(), n = 0;
+    if (!days[d]) d--;
+    while (days[d--]) n++;
+    return n;
+  }
+  function masteredCount(P) {
+    let n = 0;
+    for (const id in P.p) n += P.p[id][0] === 4;
+    return n;
+  }
+  function toast(text) {
+    toastEl.textContent = text;
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove('show'), 3200);
+  }
+  function applyTheme() {
+    const theme = state.theme === 'auto' ? hostTheme : state.theme;
+    if (theme) document.documentElement.dataset.theme = theme; else delete document.documentElement.dataset.theme;
+  }
+
+  // ---------- audio ----------
+  function blip(ok) {
+    if (!state.sfx) return;
+    try {
+      audioCtx ??= new AudioContext();
+      const t = audioCtx.currentTime, osc = audioCtx.createOscillator(), gain = audioCtx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(ok ? 660 : 220, t);
+      osc.frequency.setValueAtTime(ok ? 990 : 165, t + 0.09);
+      gain.gain.setValueAtTime(0.1, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.24);
+      osc.connect(gain).connect(audioCtx.destination);
+      osc.start(t);
+      osc.stop(t + 0.25);
+    } catch { /* no Web Audio here: play silently */ }
+  }
+  /** Browser voices for the current language, best first: chosen voice, exact locale, then higher-quality engines. */
+  function voices() {
+    const prefix = meta.tts.slice(0, 2), chosen = state.voices[meta.code];
+    const score = (v) => (v.voiceURI === chosen ? 8 : 0) + (v.lang.replace('_', '-') === meta.tts ? 2 : 0) + (/natural|neural|enhanced|premium|google|siri/i.test(v.name) ? 1 : 0);
+    return (synth?.getVoices() ?? []).filter((v) => v.lang.toLowerCase().startsWith(prefix)).sort((a, b) => score(b) - score(a));
+  }
+  function tts(text) {
+    if (native) {
+      if (native.speak(text, meta.tts, state.rate) === false) toast(`No ${meta.name} voice on this device. Add one in Android Settings, Text-to-speech.`);
+      return;
+    }
+    const [voice] = voices();
+    if (cloud && !voice) return void cloud.speak(text, { language: meta.tts, rate: Math.max(0.7, state.rate) }).catch(() => {});
+    if (!synth) return;
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = meta.tts;
+    u.rate = state.rate;
+    u.voice = voice ?? null;
+    synth.speak(u);
+  }
+  function stopAudio() {
+    player.pause();
+    if (native) native.stop(); else { synth?.cancel(); cloud?.stop(); }
+  }
+  /** Plays the native Tatoeba recording when the deck has one and it can be loaded, else speaks the sentence. */
+  function speak(rec) {
+    stopAudio();
+    if (!rec[6]) return tts(rec[1]);
+    player.src = `${TATOEBA}/audio/download/${rec[6]}`;
+    player.playbackRate = state.rate;
+    player.play().catch((err) => err.name !== 'AbortError' && tts(rec[1]));
+  }
+
+  // ---------- deck ----------
+  async function setLang(code) {
+    const next = langs.find((l) => l.code === code) ?? langs[0];
+    deck = await (await fetch(`data/${next.code}.json`)).json();
+    meta = next;
+    state.lang = meta.code;
+    save();
+    // The deck lists one sentence per word in frequency order first, so insertion order is rank order.
+    const surface = new Map(), letters = new Set();
+    byId = new Map();
+    for (const r of deck) {
+      const w = wordOf(r), k = w.toLowerCase();
+      byId.set(r[0], r);
+      if (!surface.has(k) || r[3]) surface.set(k, w); // prefer the mid-sentence spelling
+    }
+    words = [...surface.values()];
+    wordAt = new Map([...surface.keys()].map((k, i) => [k, i]));
+    for (const k of surface.keys()) for (const ch of k) if (ch > '\x7f' && /\p{Script=Latin}/u.test(ch)) letters.add(ch);
+    accents = [...letters].sort((a, b) => a.localeCompare(b, meta.tts));
+    collections = [
+      { id: 'ft', name: 'Fluency Fast Track', note: 'One sentence per word, most common first', items: deck.slice(0, meta.ft) },
+      ...[...TIERS, Infinity].map((hi, i, all) => ({
+        id: `t${hi}`,
+        name: hi === Infinity ? `Beyond ${fmt(TIERS.at(-1))}` : `${fmt(hi)} Most Common Words`,
+        note: `Missing word ranks ${fmt((all[i - 1] ?? 0) + 1)}${hi === Infinity ? ' and rarer' : `–${fmt(hi)}`}`,
+        items: deck.filter((r) => r[5] <= hi && r[5] > (all[i - 1] ?? 0)),
+      })).filter((c) => c.items.length),
+      { id: 'all', name: 'Random', note: 'Every sentence, shuffled', items: deck, shuffle: true },
+      { id: 'fav', name: 'Favorites', note: 'Flat 2 points per answer', get items() { const { fav } = prog(); return deck.filter((r) => fav[r[0]]); } },
+    ];
+    browse.text = '';
+    document.getElementById('lang-pill').textContent = meta.name;
+  }
+
+  function buildRound(col, review) {
+    const { p } = prog(), t = today(), size = state.round, items = col.items;
+    const due = shuffle(items.filter((r) => p[r[0]]?.[1] <= t));
+    if (review) return due.slice(0, size);
+    const fresh = items.filter((r) => !p[r[0]]);
+    const reviews = due.slice(0, fresh.length ? size >> 1 : size);
+    const picked = [...reviews, ...(col.shuffle ? shuffle(fresh) : fresh).slice(0, size - reviews.length)];
+    if (picked.length < size) {
+      const taken = new Set(picked);
+      picked.push(...shuffle(items.filter((r) => !taken.has(r))).slice(0, size - picked.length));
+    }
+    return shuffle(picked);
+  }
+
+  /** The answer plus three distractors of similar frequency that are not accent or case variants of it. */
+  function choices(rec) {
+    const answer = wordOf(rec), at = wordAt.get(answer.toLowerCase()), target = fold(answer), pool = [];
+    const lo = Math.max(0, Math.min(at - 30, words.length - 61)), hi = Math.min(words.length, lo + 61);
+    for (let i = lo; i < hi; i++) if (fold(words[i]) !== target) pool.push(words[i]);
+    const cap = rec[3] === 0 && answer[0] !== answer[0].toLowerCase();
+    return shuffle([answer, ...shuffle(pool).slice(0, 3).map((w) => (cap ? w[0].toUpperCase() + w.slice(1) : w))]);
+  }
+
+  // ---------- game ----------
+  function start(id, review) {
+    const col = collections.find((c) => c.id === id) ?? collections[0], items = buildRound(col, review);
+    if (!items.length) return toast(col.id === 'fav' ? 'Star a sentence after answering to add it here.' : 'Nothing to play here yet.');
+    if (!review && col.id !== 'fav') state.last[state.lang] = col.id;
+    round = { col, items, i: 0, score: 0, right: 0, combo: 0, log: [], earned: [], mode: state.mode, skill: canSpeak() ? state.skill : 'vocab', level: levelOf(prog().score) };
+    ask();
+    if (location.hash === '#round') route(); else location.hash = 'round';
+  }
+  function ask() {
+    const rec = round.items[round.i];
+    q = { rec, answer: wordOf(rec), options: round.mode === 'mc' ? choices(rec) : null, hinted: false, done: false };
+    if (round.skill === 'listen') speak(rec); else stopAudio();
+  }
+  function answer(given) {
+    if (q.done) return;
+    const P = prog(), t = today(), id = q.rec[0], e = P.p[id], before = P.days[t] ?? 0;
+    const exact = norm(given) === norm(q.answer), ok = exact || (round.mode === 'text' && key(given) === key(q.answer));
+    let pts = 0, note;
+    if (round.col.id === 'fav') {
+      pts = ok * 2;
+      note = 'Favorites score a flat 2 points and leave mastery untouched.';
+    } else if (ok) {
+      const dueNow = !e || e[1] <= t, m = dueNow ? Math.min(4, (e?.[0] ?? 0) + 1) : e[0];
+      pts = (round.mode === 'text' ? 8 : 4) * m;
+      if (q.hinted || !dueNow) pts = Math.ceil(pts / 2);
+      if (dueNow) P.p[id] = [m, t + INTERVALS[m - 1]];
+      note = `${m * 25}% mastered. ${dueNow ? `Next review in ${plural(INTERVALS[m - 1], 'day')}.` : 'Reviewed early, so half points.'}${q.hinted ? ' Hint used, so half points.' : ''}`;
+    } else {
+      P.p[id] = [0, t];
+      note = 'Back to 0% mastered. It is ready for review right away.';
+    }
+    if (ok && !exact) note = `Mind the accents: ${q.answer}. ${note}`;
+    P.score += pts;
+    if (before + pts) P.days[t] = before + pts;
+    P.seen++;
+    P.right += ok;
+    P.typed += ok && round.mode === 'text';
+    round.score += pts;
+    round.right += ok;
+    round.combo = ok ? round.combo + 1 : 0;
+    round.log.push({ rec: q.rec, ok });
+    Object.assign(q, { done: true, ok, given, pts, note });
+    save();
+    blip(ok);
+    if (before < state.goal && before + pts >= state.goal) toast(`Daily goal reached: ${fmt(state.goal)} points`);
+    if (state.autoplay && canSpeak()) speak(q.rec);
+    route();
+  }
+  function next() {
+    if (++round.i < round.items.length) ask();
+    else {
+      stopAudio();
+      const P = prog(), level = levelOf(P.score);
+      if (round.right === round.items.length && round.right >= 10) P.perfect++;
+      round.earned = BADGES.filter(([id, , , test]) => !P.badges.includes(id) && test(P));
+      P.badges.push(...round.earned.map(([id]) => id));
+      save();
+      if (level > round.level) toast(`Level up! You reached level ${level}.`);
+    }
+    route();
+  }
+  function markInput(input) {
+    const good = key(q.answer).startsWith(key(input.value));
+    input.classList.toggle('ok', good && !!input.value);
+    input.classList.toggle('bad', !good);
+  }
+
+  // ---------- views ----------
+  const seg = (name, label, opts) => `<div class="seg" role="group" aria-label="${label}">${opts.map(([v, text, off]) =>
+    `<button type="button" data-do="set" data-arg="${name}" data-val="${v}" aria-pressed="${state[name] === v}"${off ? ' disabled' : ''}>${text}</button>`).join('')}</div>`;
+  const field = (label, control) => `<div class="field"><span>${label}</span>${control}</div>`;
+  const tile = (label, value, alert, extra = '') => `<div class="tile${alert ? ' alert' : ''}"><span class="num">${value}</span><small>${label}</small>${extra}</div>`;
+  const marked = ([, text, , s, n], cls) => `${esc(text.slice(0, s))}<b class="gap ${cls}">${esc(text.substr(s, n))}</b>${esc(text.slice(s + n))}`;
+  const lookup = (rec) => (meta.ids
+    ? `<a href="${TATOEBA}/sentences/show/${rec[0]}" target="_blank" rel="noopener">Tatoeba #${rec[0]}</a>`
+    : `<a href="${TATOEBA}/en/sentences/search?query=${encodeURIComponent(`"${rec[1]}"`)}" target="_blank" rel="noopener">Find on Tatoeba</a>`);
+
+  function collectionRow(c) {
+    const { p } = prog(), t = today(), items = c.items, n = items.length;
+    let played = 0, mastered = 0, due = 0;
+    for (const r of items) {
+      const e = p[r[0]];
+      if (e) { played++; mastered += e[0] === 4; due += e[1] <= t; }
+    }
+    return `<article class="col">
+      <div><h3>${c.name}</h3><small>${c.note}. ${fmt(played)} of ${fmt(n)} played, ${fmt(mastered)} mastered.</small></div>
+      <div class="row">
+        ${due ? `<button class="btn small" data-do="start" data-arg="${c.id}" data-val="review">Review ${fmt(due)}</button>` : ''}
+        <button class="btn go small" data-do="start" data-arg="${c.id}" aria-label="Play ${c.name}">Play</button>
+      </div>
+      <div class="meter thin" role="img" aria-label="${fmt(played)} of ${fmt(n)} played"><i class="gold" style="width:${pct(mastered, n)}%"></i><i style="width:${pct(played - mastered, n)}%"></i></div>
+    </article>`;
+  }
+
+  function home() {
+    const P = prog(), t = today(), level = levelOf(P.score), lo = levelFloor(level), hi = levelFloor(level + 1), pts = P.days[t] ?? 0;
+    const current = collections.find((c) => c.id === state.last[state.lang]) ?? collections[0];
+    let due = 0;
+    for (const id in P.p) due += P.p[id][1] <= t;
+    return `${state.intro ? `<section class="card stack intro">
+        <h2>How Lacuna works</h2>
+        <p>Each sentence has one word missing. Pick it or type it, hear the sentence, and earn points. Sentences you get right come back after 1, 10, 30 and 180 days until they stick.</p>
+        <div class="row"><button class="btn small" data-do="set" data-arg="intro" data-val="false">Got it</button></div>
+      </section>` : ''}
+      <section class="card hero">
+        <div class="ring" style="--p:${pct(P.score - lo, hi - lo)}" role="img" aria-label="Level ${level}"><div><span class="num">${level}</span><small>level</small></div></div>
+        <div class="stack">
+          <div><h1>${meta.name}</h1><small><span class="num">${fmt(P.score)}</span> points, ${fmt(hi - P.score)} to level ${level + 1}</small></div>
+          <div class="row">
+            <button class="btn go" data-do="start" data-arg="${current.id}">Play ${current.name}</button>
+            ${due ? `<button class="btn" data-do="start" data-arg="all" data-val="review">Review ${fmt(due)} due</button>` : ''}
+          </div>
+        </div>
+      </section>
+      <section class="tiles">
+        ${tile('Day streak', streak(P.days), false)}
+        ${tile(`of ${fmt(state.goal)} points today`, fmt(pts), false, `<div class="meter thin"><i class="${pts >= state.goal ? 'gold' : ''}" style="width:${pct(pts, state.goal)}%"></i></div>`)}
+        ${tile('Ready for review', fmt(due), due)}
+        ${tile('Sentences mastered', fmt(masteredCount(P)))}
+      </section>
+      <section class="card stack">
+        ${field('Answer by', seg('mode', 'Answer by', [['mc', 'Multiple choice · 4 pts'], ['text', 'Typing · 8 pts']]))}
+        ${field('Skill', seg('skill', 'Skill', [['vocab', 'Vocabulary'], ['listen', 'Listening', !canSpeak()]]))}
+      </section>
+      <section class="card stack"><h2>Collections</h2>${collections.map(collectionRow).join('')}</section>
+      <small>Sentences and translations come from <a href="${TATOEBA}" target="_blank" rel="noopener">Tatoeba</a> (CC BY 2.0 FR). ${meta.ranks === 'list'
+        ? 'Word ranks follow film and TV subtitle frequency (FrequencyWords, from OpenSubtitles).' : 'Word ranks are counted within this deck.'}</small>`;
+  }
+
+  function summary() {
+    const n = round.log.length, P = prog(), level = levelOf(P.score), pts = P.days[today()] ?? 0;
+    return `<section class="card stack pop">
+        <h1>${round.right === n ? 'Perfect round' : round.right >= n * 0.7 ? 'Round complete' : 'Round done, more to learn'}</h1>
+        <div class="tiles">${tile('Points', `+${fmt(round.score)}`)}${tile('Correct', `${round.right} / ${n}`)}${tile(level > round.level ? 'New level' : 'Level', level, level > round.level)}</div>
+        <div><div class="meter"><i class="${pts >= state.goal ? 'gold' : ''}" style="width:${pct(pts, state.goal)}%"></i></div><small>${fmt(pts)} of ${fmt(state.goal)} points today</small></div>
+        ${round.earned.map(([, name, how]) => `<div class="verdict ok"><strong>Badge earned: ${name}</strong><div>${how}</div></div>`).join('')}
+        <div class="row">
+          <button class="btn go" data-do="start" data-arg="${round.col.id}" data-focus>Play again</button>
+          <button class="btn" data-do="quit">Back to collections</button>
+        </div>
+      </section>
+      <ul class="results">${round.log.map(({ rec, ok }) =>
+        `<li class="${ok ? '' : 'bad'}"><p dir="auto" lang="${meta.tts}">${marked(rec, ok ? 'ok' : 'bad')}</p><small>${esc(rec[2])}</small></li>`).join('')}</ul>`;
+  }
+
+  function playView() {
+    if (round.i >= round.items.length) return summary();
+    const { rec } = q, [id, text, en, s, n, rank] = rec, listen = round.skill === 'listen', P = prog(), speech = canSpeak();
+    const gap = round.mode === 'text'
+      ? `<input id="answer" class="gap" style="width:${Math.max(2.5, n * 0.75)}em" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="done" aria-label="Missing word" data-focus>`
+      : `<span class="gap" style="width:${Math.max(2.5, n * 0.7)}em"></span>`;
+    const sentence = q.done ? marked(rec, q.ok ? 'ok' : 'bad') : `${esc(text.slice(0, s))}${gap}${esc(text.slice(s + n))}`;
+    const translation = q.done || (!listen && state.translation === 'always') ? esc(en)
+      : listen ? 'Listen, then fill the gap.' : 'The translation appears after you answer.';
+    const options = q.options && `<div class="choices">${q.options.map((o, i) => {
+      const cls = !q.done ? '' : norm(o) === norm(q.answer) ? ' ok' : o === q.given ? ' bad' : '';
+      return `<button type="button" class="btn${cls}" data-do="pick" data-arg="${i}" dir="auto"${q.done ? ' disabled' : ''}><kbd>${i + 1}</kbd>${esc(o)}</button>`;
+    }).join('')}</div>`;
+    const replay = listen && !q.done ? `<button type="button" class="btn" data-do="say" data-arg="${id}">Replay</button>` : '';
+    const controls = q.done
+      ? `${options || ''}
+         <div class="verdict ${q.ok ? 'ok' : 'bad'} pop" role="status">
+           <strong>${q.ok ? `Correct, +${q.pts}` : 'Not quite'}</strong>
+           ${q.ok || q.options ? '' : `<span>You typed <s>${esc(q.given)}</s>.</span>`}
+           <div>${esc(q.note)}</div>
+           <small><b lang="${meta.tts}">${esc(q.answer)}</b> is word ${fmt(rank)} by frequency.
+             <a href="https://en.wiktionary.org/wiki/${encodeURIComponent(q.answer.toLowerCase())}" target="_blank" rel="noopener">Look it up</a> · ${lookup(rec)}</small>
+         </div>
+         <div class="row">
+           ${speech ? `<button type="button" class="btn small" data-do="say" data-arg="${id}">Listen</button>` : ''}
+           <button type="button" class="btn small${P.fav[id] ? ' on' : ''}" data-do="fav" data-arg="${id}" aria-pressed="${!!P.fav[id]}">${P.fav[id] ? '★ Favorite' : '☆ Favorite'}</button>
+           <button type="button" class="btn small" data-do="known" data-arg="${id}"${P.p[id]?.[0] === 4 ? ' disabled' : ''}>I know this</button>
+         </div>
+         <div class="dock"><button type="button" class="btn go" data-do="next" data-focus>${round.i + 1 < round.items.length ? 'Next sentence' : 'Finish round'}</button></div>`
+      : round.mode === 'text'
+        ? `${accents.length ? `<div class="keys" aria-label="Special letters">${accents.map((ch) => `<button type="button" class="btn" data-do="key" data-arg="${ch}">${ch}</button>`).join('')}</div>` : ''}
+           <div class="dock row"><button class="btn go">Check</button><button type="button" class="btn" data-do="hint">Hint, half points</button>${replay}</div>`
+        : `${options}${replay && `<div class="row">${replay}</div>`}`;
+    return `<div class="play-top">
+        <button class="btn small" data-do="quit" aria-label="Quit round">✕</button>
+        <div class="meter" role="img" aria-label="Sentence ${round.i + 1} of ${round.items.length}"><i style="width:${pct(round.i + q.done, round.items.length)}%"></i></div>
+        ${round.combo > 1 ? `<span class="chip">${round.combo} in a row</span>` : ''}
+        <span class="num">${fmt(round.score)} pts</span>
+      </div>
+      <form id="question" class="stack">
+        <section class="card stack stage${q.done ? (q.ok ? ' right' : ' wrong') : ''}">
+          <small>${round.col.name} · ${P.p[id] ? `${P.p[id][0] * 25}% mastered` : 'new sentence'}</small>
+          <p class="sentence" dir="auto" lang="${meta.tts}">${sentence}</p>
+          <p class="muted">${translation}</p>
+        </section>
+        ${controls}
+      </form>`;
+  }
+
+  function listHTML() {
+    const { p, fav } = prog(), t = today(), needle = norm(browse.text);
+    const keep = {
+      played: (r) => p[r[0]], due: (r) => p[r[0]]?.[1] <= t, mastered: (r) => p[r[0]]?.[0] === 4, fav: (r) => fav[r[0]], all: () => true,
+    }[browse.filter];
+    const hits = deck.filter((r) => keep(r) && (!needle || norm(r[1]).includes(needle) || norm(r[2]).includes(needle)));
+    if (!hits.length) return `<p class="muted">${needle ? 'No sentence matches that search.' : 'Nothing here yet. Play a round and your sentences will show up.'}</p>`;
+    return `<small>${plural(hits.length, 'sentence')}${hits.length > LIST_LIMIT ? `, showing the first ${LIST_LIMIT}` : ''}</small>
+      <ul class="results">${hits.slice(0, LIST_LIMIT).map((r) => {
+        const e = p[r[0]];
+        return `<li class="${e ? (e[0] === 4 ? 'gold' : '') : 'new'}">
+          <p dir="auto" lang="${meta.tts}">${marked(r, '')}</p><small>${esc(r[2])}</small>
+          <div class="row">
+            <span class="chip">${e ? `${e[0] * 25}%${e[1] <= t ? ', due' : `, due in ${plural(e[1] - t, 'day')}`}` : 'new'}</span>
+            ${canSpeak() ? `<button class="btn small" data-do="say" data-arg="${r[0]}">Listen</button>` : ''}
+            <button class="btn small${fav[r[0]] ? ' on' : ''}" data-do="fav" data-arg="${r[0]}" aria-pressed="${!!fav[r[0]]}" aria-label="Favorite">${fav[r[0]] ? '★' : '☆'}</button>
+            ${e ? `<button class="btn small" data-do="forget" data-arg="${r[0]}">Reset</button>` : ''}
+          </div></li>`;
+      }).join('')}</ul>`;
+  }
+  function sentences() {
+    const filters = [['played', 'Played'], ['due', 'Due'], ['mastered', 'Mastered'], ['fav', 'Favorites'], ['all', 'Whole deck']];
+    return `<section class="stack"><h1>${meta.name} sentences</h1>
+      <input id="search" type="search" placeholder="Search in ${meta.name} or English" value="${esc(browse.text)}" aria-label="Search sentences">
+      <div class="seg" role="group" aria-label="Show">${filters.map(([v, text]) => `<button type="button" data-do="filter" data-arg="${v}" aria-pressed="${browse.filter === v}">${text}</button>`).join('')}</div>
+      <div id="list" class="stack">${listHTML()}</div></section>`;
+  }
+
+  function stats() {
+    const P = prog(), t = today(), buckets = [0, 0, 0, 0, 0], soon = [0, 0, 0, 0];
+    for (const id in P.p) {
+      const [m, due] = P.p[id];
+      buckets[m]++;
+      soon[due <= t ? 0 : due === t + 1 ? 1 : due <= t + 7 ? 2 : 3]++;
+    }
+    const played = buckets.reduce((a, b) => a + b), level = levelOf(P.score);
+    const days = Array.from({ length: 14 }, (_, i) => t - 13 + i), points = days.map((d) => P.days[d] ?? 0);
+    const top = Math.max(state.goal, ...points), shade = (i) => (i === 4 ? 'var(--gap)' : `color-mix(in srgb, var(--primary) ${25 + 25 * i}%, var(--bg))`);
+    return `<section class="card stack"><h1>${meta.name} stats</h1>
+        <div class="tiles">
+          ${tile('Total points', fmt(P.score))}${tile('Level', level)}${tile('Day streak', streak(P.days))}
+          ${tile('Best day', fmt(Math.max(0, ...Object.values(P.days))))}${tile('Sentences played', fmt(played))}
+          ${tile('Answers correct', P.seen ? `${Math.round(pct(P.right, P.seen))}%` : '–')}
+        </div></section>
+      <section class="card stack"><h2>Points per day</h2>
+        <div class="days" role="img" aria-label="Points per day for the last 14 days">${points.map((v) =>
+          `<div>${v ? fmt(v) : ''}<i class="${v >= state.goal ? 'hit' : ''}" style="height:${pct(v, top) * 0.85}%"></i></div>`).join('')}</div>
+        <div class="day-labels">${days.map((d) => `<span>${new Date(d * DAY).toLocaleDateString('en', { weekday: 'narrow', timeZone: 'UTC' })}</span>`).join('')}</div>
+        <small>Last 14 days, today on the right. Marigold bars reached the daily goal of ${fmt(state.goal)} points.</small></section>
+      <section class="card stack"><h2>Mastery</h2>
+        <div class="meter" role="img" aria-label="Sentences by mastery">${buckets.map((b, i) => `<i style="width:${pct(b, played)}%;background:${shade(i)}"></i>`).join('')}</div>
+        <div class="legend">${buckets.map((b, i) => `<span><i style="background:${shade(i)}"></i>${i * 25}%: ${fmt(b)}</span>`).join('')}</div>
+        <small>Each correct answer on a due sentence adds 25% and schedules the next review in 1, 10, 30, then 180 days. A wrong answer resets it to 0%.</small></section>
+      <section class="card stack"><h2>Reviews coming up</h2>
+        <div class="tiles">${tile('Due now', fmt(soon[0]), soon[0])}${tile('Tomorrow', fmt(soon[1]))}${tile('Within a week', fmt(soon[2]))}${tile('Later', fmt(soon[3]))}</div></section>
+      <section class="card stack"><h2>Badges</h2>
+        <div class="badges">${BADGES.map(([id, name, how, test]) => `<div class="badge${P.badges.includes(id) || test(P) ? ' got' : ''}"><strong>${name}</strong><small>${how}</small></div>`).join('')}</div></section>`;
+  }
+
+  function languages() {
+    return `<section class="stack"><h1>Choose a language</h1><small>All courses teach from English. Progress is kept per language.</small>
+      <div class="langs">${langs.map((l) => `<button class="btn${l.code === state.lang ? ' on' : ''}" data-do="lang" data-arg="${l.code}">
+        <span>${l.name}</span><small lang="${l.tts}">${l.native}</small><small>${fmt(l.n)} sentences${state.langs[l.code]?.score ? `, ${fmt(state.langs[l.code].score)} pts` : ''}</small></button>`).join('')}</div></section>`;
+  }
+
+  function options() {
+    const list = native ? [] : voices();
+    const engine = native ? 'this device’s text-to-speech engine'
+      : list.length ? 'the browser voice chosen above'
+        : cloud ? 'a Claude voice, because this browser has no voice for the language'
+          : synth ? 'your browser’s default voice; it has none listed for this language, so it may sound off or stay silent'
+            : 'nothing: no speech engine is available here, so audio and Listening are off';
+    return `<section class="card stack"><h1>Options</h1>
+        ${field('Sentences per round', seg('round', 'Sentences per round', [5, 10, 20, 40].map((v) => [v, v])))}
+        ${field('Daily goal, points', seg('goal', 'Daily goal', [50, 100, 200, 500].map((v) => [v, v])))}
+        ${field('Show the translation', seg('translation', 'Show the translation', [['always', 'Always'], ['after', 'After answering']]))}
+        ${field('Accept answers without accents', seg('lenient', 'Accept answers without accents', [[true, 'Yes'], [false, 'No']]))}
+        ${field('Theme', seg('theme', 'Theme', [['auto', 'Match device'], ['light', 'Light'], ['dark', 'Dark']]))}
+      </section>
+      <section class="card stack"><h2>Sound</h2>
+        ${field('Play the sentence after answering', seg('autoplay', 'Autoplay', [[true, 'On', !canSpeak()], [false, 'Off']]))}
+        ${field('Speech speed', seg('rate', 'Speech speed', [[0.7, 'Slow'], [0.85, 'Relaxed'], [1, 'Normal']]))}
+        ${list.length ? field(`${meta.name} voice`, `<select id="voice" aria-label="${meta.name} voice">${list.map((v, i) => `<option value="${esc(v.voiceURI)}"${i ? '' : ' selected'}>${esc(v.name)}</option>`).join('')}</select>`) : ''}
+        ${field('Right and wrong chimes', seg('sfx', 'Chimes', [[true, 'On'], [false, 'Off']]))}
+        <small>Audio uses a Tatoeba recording when the deck lists one, otherwise ${engine}.</small>
+        ${canSpeak() ? '<div class="row"><button class="btn small" data-do="test">Play a sample sentence</button></div>' : ''}
+      </section>
+      <section class="card stack"><h2>Back up or move progress</h2>
+        <small>Progress lives only in this browser or app. Copy the text below to keep a backup, or paste a backup and choose Restore.</small>
+        <textarea id="backup" aria-label="Progress backup" spellcheck="false">${esc(JSON.stringify(state))}</textarea>
+        <div class="row">
+          <button class="btn" data-do="copy">Copy backup</button>
+          <button class="btn" data-do="restore">Restore from text</button>
+          <button class="btn" data-do="reset">Erase all progress</button>
+        </div>
+      </section>`;
+  }
+
+  const routes = { home, sentences, stats, options, languages, round: playView };
+  function route() {
+    const name = location.hash.slice(1), at = routes[name] && (name !== 'round' || round) ? name : 'home';
+    if (at !== 'round') stopAudio();
+    document.body.classList.toggle('playing', at === 'round' && round.i < round.items.length);
+    for (const a of document.querySelectorAll('.bar nav a')) a.toggleAttribute('aria-current', a.hash === `#${at}`);
+    view.innerHTML = routes[at]();
+    view.querySelector('[data-focus]')?.focus();
+  }
+  /** Re-renders after a change to one sentence: only the list when browsing, so the search box keeps focus. */
+  function refresh() {
+    const list = document.getElementById('list');
+    if (list) list.innerHTML = listHTML(); else route();
+  }
+
+  // ---------- events ----------
+  const actions = {
+    set(name, el) {
+      const v = el.dataset.val;
+      state[name] = typeof TYPES[name] === 'number' ? +v : typeof TYPES[name] === 'boolean' ? v === 'true' : v;
+      save();
+      applyTheme();
+      route();
+    },
+    start: (id, el) => start(id, el.dataset.val === 'review'),
+    pick: (i) => answer(q.options[i]),
+    next,
+    say: (id) => speak(byId.get(+id)),
+    test: () => speak(deck[0]),
+    quit() { round = q = null; if (location.hash === '#home') route(); else location.hash = 'home'; },
+    filter(v) { browse.filter = v; route(); },
+    hint() {
+      const input = document.getElementById('answer'), a = q.answer, v = input.value;
+      let i = 0;
+      while (i < v.length && i < a.length && key(v[i]) === key(a[i])) i++;
+      input.value = a.slice(0, i + 1);
+      q.hinted = true;
+      markInput(input);
+      input.focus();
+    },
+    key(ch) {
+      const input = document.getElementById('answer');
+      input.setRangeText(ch, input.selectionStart, input.selectionEnd, 'end');
+      markInput(input);
+      input.focus();
+    },
+    fav(id) {
+      const { fav } = prog();
+      if (fav[id]) delete fav[id]; else fav[id] = 1;
+      save();
+      refresh();
+    },
+    known(id) {
+      prog().p[id] = [4, today() + INTERVALS[3]];
+      q.note = 'Marked 100% mastered. Next review in 180 days.';
+      save();
+      route();
+    },
+    forget(id) {
+      delete prog().p[id];
+      save();
+      refresh();
+    },
+    async lang(code) {
+      round = q = null;
+      try { await setLang(code); } catch { return toast('That deck did not load. Check your connection and try again.'); }
+      if (location.hash === '#home') route(); else location.hash = 'home';
+    },
+    copy() {
+      const box = document.getElementById('backup');
+      box.select();
+      navigator.clipboard.writeText(box.value).then(() => toast('Backup copied'), () => toast('Copy blocked here. Select the text and copy it by hand.'));
+    },
+    async restore() {
+      try {
+        const data = JSON.parse(document.getElementById('backup').value);
+        if (typeof data?.langs !== 'object' || !data.langs) throw new Error('missing progress');
+        state = { ...defaults(), ...data };
+        round = q = null;
+        applyTheme();
+        await setLang(state.lang);
+        route();
+        toast('Progress restored');
+      } catch {
+        toast('That text is not a Lacuna backup. Paste the full copied text and try again.');
+      }
+    },
+    reset(_, el) {
+      if (!el.dataset.armed) { el.dataset.armed = 1; el.textContent = 'Tap again to erase everything'; return; }
+      state = { ...defaults(), lang: state.lang, theme: state.theme, intro: false };
+      round = q = null;
+      save();
+      route();
+      toast('Progress erased');
+    },
+  };
+
+  view.addEventListener('click', (e) => {
+    const el = e.target.closest('[data-do]');
+    if (el && !el.disabled) actions[el.dataset.do](el.dataset.arg, el);
+  });
+  view.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const input = document.getElementById('answer');
+    if (input?.value.trim()) answer(input.value);
+  });
+  view.addEventListener('input', (e) => {
+    if (e.target.id === 'answer') markInput(e.target);
+    else if (e.target.id === 'search') { browse.text = e.target.value; refresh(); }
+  });
+  view.addEventListener('change', (e) => {
+    if (e.target.id !== 'voice') return;
+    state.voices[meta.code] = e.target.value;
+    save();
+    speak(deck[0]);
+  });
+  addEventListener('keydown', (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey || location.hash !== '#round' || !q || q.done || !q.options) return;
+    if (e.key >= '1' && e.key <= String(q.options.length)) answer(q.options[e.key - 1]);
+  });
+  addEventListener('hashchange', route);
+  synth?.addEventListener?.('voiceschanged', () => location.hash === '#options' && route());
+
+  // Hosted on claude.ai the page may be offered a Claude voice; it covers browsers without speech synthesis.
+  window.claude?.use('tts').then((voice) => {
+    if (!voice) return;
+    cloud = voice;
+    if (meta && !round) route();
+  }, () => {});
+  try {
+    if (!native) navigator.serviceWorker?.register('sw.js').catch(() => {});
+  } catch { /* service workers are refused in this frame: the app simply stays online-only */ }
+
+  (async () => {
+    applyTheme();
+    langs = await (await fetch('data/langs.json')).json();
+    await setLang(state.lang);
+    route();
+  })().catch(() => {
+    view.innerHTML = '<section class="card stack"><h1>The sentence decks did not load</h1><p>Lacuna reads its decks from the <code>data</code> folder next to this page. Serve the folder over HTTP (for example <code>npx serve web</code>) instead of opening the file directly, then reload.</p></section>';
+  });
+})();
