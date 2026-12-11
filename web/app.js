@@ -2,9 +2,10 @@
 (() => {
   const DAY = 864e5, INTERVALS = [1, 10, 30, 180], TIERS = [100, 500, 1000, 2000, 3000, 5000];
   const KEY = 'lacuna.v1', TATOEBA = 'https://tatoeba.org', LIST_LIMIT = 60, BOARD_LIMIT = 50, TROUBLE = 2;
+  const WIKTIONARY = { nor: 'no' }; // edition per spoken language where it is not the speech locale's first two letters
   const EMPTY = { fav: 'Star a sentence after answering to add it here.', hard: 'No trouble spots yet. Sentences you miss twice land here.' };
   const defaults = () => ({
-    lang: 'spa', mode: 'mc', skill: 'vocab', round: 10, goal: 100, autoplay: true, rate: 1, theme: 'auto',
+    lang: 'spa', base: 'eng', mode: 'mc', skill: 'vocab', round: 10, goal: 100, autoplay: true, rate: 1, theme: 'auto',
     translation: 'always', lenient: false, sfx: true, intro: true, board: false, voices: {}, last: {}, langs: {},
   });
   const TYPES = defaults();
@@ -26,7 +27,7 @@
   const native = window.LacunaNative, synth = window.speechSynthesis, hostTheme = document.documentElement.dataset.theme;
   const view = document.getElementById('view'), toastEl = document.getElementById('toast'), player = new Audio();
 
-  let state = load(), langs, meta, deck, byId, words, wordAt, accents, collections, round = null, q = null;
+  let state = load(), catalog, pickBase, meta, deck, byId, words, wordAt, accents, collections, round = null, q = null;
   let cloud = null, board = null, boardTab = 'week', published = '', boardRequest = 0, boardLeaving = false;
   let boardWrite = Promise.resolve(), audioCtx, toastTimer, browse = { text: '', filter: 'played' };
 
@@ -159,11 +160,16 @@
   }
 
   // ---------- deck ----------
-  async function setLang(code) {
-    const next = langs.find((l) => l.code === code) ?? langs[0];
-    deck = await (await fetch(`data/${next.code}.json`)).json();
-    meta = next;
+  /** Language details by code, from the catalog: { code, name, native, tts }. */
+  const langOf = (code) => { const [name, native, tts] = catalog.langs[code]; return { code, name, native, tts }; };
+  /** Loads the deck for learning `code` from `base`, falling back to the closest deck that exists. */
+  async function setLang(code, base) {
+    const { pairs } = catalog, forLang = pairs.filter((x) => x.t === code);
+    const pair = forLang.find((x) => x.b === base) ?? forLang.find((x) => x.b === 'eng') ?? forLang[0] ?? pairs.find((x) => x.b === base) ?? pairs[0];
+    deck = await (await fetch(`data/${pair.t}-${pair.b}.json`)).json();
+    meta = { ...pair, ...langOf(pair.t), base: langOf(pair.b) };
     state.lang = meta.code;
+    state.base = pickBase = pair.b;
     save();
     // The deck lists one sentence per word in frequency order first, so insertion order is rank order.
     const surface = new Map(), letters = new Set();
@@ -190,7 +196,7 @@
       { id: 'fav', name: 'Favorites', note: 'Flat 2 points per answer', personal: true, get items() { const { fav } = prog(); return deck.filter((r) => fav[r[0]]); } },
     ];
     browse.text = '';
-    document.getElementById('lang-pill').textContent = meta.name;
+    document.getElementById('lang-pill').textContent = meta.base.code === 'eng' ? meta.name : `${meta.name} · ${meta.base.name}`;
   }
 
   function buildRound(col, review) {
@@ -326,7 +332,7 @@
       <section class="card hero">
         <div class="ring" style="--p:${pct(P.score - lo, hi - lo)}" role="img" aria-label="Level ${level}"><div><span class="num">${level}</span><small>level</small></div></div>
         <div class="stack">
-          <div><h1>${meta.name}</h1><small><span class="num">${fmt(P.score)}</span> points, ${fmt(hi - P.score)} to level ${level + 1}</small></div>
+          <div><h1>${meta.name}</h1><small>${meta.base.code === 'eng' ? '' : `from ${meta.base.name} · `}<span class="num">${fmt(P.score)}</span> points, ${fmt(hi - P.score)} to level ${level + 1}</small></div>
           <div class="row">
             <button class="btn go" data-do="start" data-arg="${current.id}">Play ${current.name}</button>
             ${due ? `<button class="btn" data-do="start" data-arg="all" data-val="review">Review ${fmt(due)} due</button>` : ''}
@@ -361,7 +367,7 @@
         </div>
       </section>
       <ul class="results">${round.log.map(({ rec, ok }) =>
-        `<li class="${ok ? '' : 'bad'}"><p dir="auto" lang="${meta.tts}">${marked(rec, ok ? 'ok' : 'bad')}</p><small>${esc(rec[2])}</small></li>`).join('')}</ul>`;
+        `<li class="${ok ? '' : 'bad'}"><p dir="auto" lang="${meta.tts}">${marked(rec, ok ? 'ok' : 'bad')}</p><small dir="auto" lang="${meta.base.tts}">${esc(rec[2])}</small></li>`).join('')}</ul>`;
   }
 
   function playView() {
@@ -371,7 +377,7 @@
       ? `<input id="answer" class="gap" style="width:${Math.max(2.5, n * 0.75)}em" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="done" aria-label="Missing word" data-focus>`
       : `<span class="gap" style="width:${Math.max(2.5, n * 0.7)}em"></span>`;
     const sentence = q.done ? marked(rec, q.ok ? 'ok' : 'bad') : `${esc(text.slice(0, s))}${gap}${esc(text.slice(s + n))}`;
-    const translation = q.done || (!listen && state.translation === 'always') ? esc(en)
+    const shown = q.done || (!listen && state.translation === 'always'), translation = shown ? esc(en)
       : listen ? 'Listen, then fill the gap.' : 'The translation appears after you answer.';
     const options = q.options && `<div class="choices">${q.options.map((o, i) => {
       const cls = !q.done ? '' : norm(o) === norm(q.answer) ? ' ok' : o === q.given ? ' bad' : '';
@@ -385,7 +391,7 @@
            ${q.ok || q.options || !q.given ? '' : `<span>You typed <s>${esc(q.given)}</s>.</span>`}
            <div>${esc(q.note)}</div>
            <small><b lang="${meta.tts}">${esc(q.answer)}</b> is word ${fmt(rank)} by frequency.
-             <a href="https://en.wiktionary.org/wiki/${encodeURIComponent(q.answer.toLowerCase())}" target="_blank" rel="noopener">Look it up</a> · ${lookup(rec)}</small>
+             <a href="https://${WIKTIONARY[meta.base.code] ?? meta.base.tts.slice(0, 2)}.wiktionary.org/wiki/${encodeURIComponent(q.answer.toLowerCase())}" target="_blank" rel="noopener">Look it up</a> · ${lookup(rec)}</small>
          </div>
          <div class="row">
            ${speech ? `<button type="button" class="btn small" data-do="say" data-arg="${id}">Listen</button>` : ''}
@@ -407,7 +413,7 @@
         <section class="card stack stage${q.done ? (q.ok ? ' right' : ' wrong') : ''}">
           <small>${round.col.name} · ${P.p[id] ? `${P.p[id][0] * 25}% mastered` : 'new sentence'}</small>
           <p class="sentence" dir="auto" lang="${meta.tts}">${sentence}</p>
-          <p class="muted">${translation}</p>
+          <p class="muted" dir="auto"${shown ? ` lang="${meta.base.tts}"` : ''}>${translation}</p>
         </section>
         ${controls}
       </form>`;
@@ -424,7 +430,7 @@
       <ul class="results">${hits.slice(0, LIST_LIMIT).map((r) => {
         const e = p[r[0]];
         return `<li class="${e ? (e[0] === 4 ? 'gold' : '') : 'new'}">
-          <p dir="auto" lang="${meta.tts}">${marked(r, '')}</p><small>${esc(r[2])}</small>
+          <p dir="auto" lang="${meta.tts}">${marked(r, '')}</p><small dir="auto" lang="${meta.base.tts}">${esc(r[2])}</small>
           <div class="row">
             <span class="chip">${e ? `${e[0] * 25}%${e[1] <= t ? ', due' : `, due in ${plural(e[1] - t, 'day')}`}` : 'new'}</span>
             ${canSpeak() ? `<button class="btn small" data-do="say" data-arg="${r[0]}">Listen</button>` : ''}
@@ -436,7 +442,7 @@
   function sentences() {
     const filters = [['played', 'Played'], ['due', 'Due'], ['mastered', 'Mastered'], ['fav', 'Favorites'], ['all', 'Whole deck']];
     return `<section class="stack"><h1>${meta.name} sentences</h1>
-      <input id="search" type="search" placeholder="Search in ${meta.name} or English" value="${esc(browse.text)}" aria-label="Search sentences">
+      <input id="search" type="search" placeholder="Search in ${meta.name} or ${meta.base.name}" value="${esc(browse.text)}" aria-label="Search sentences">
       <div class="seg" role="group" aria-label="Show">${filters.map(([v, text]) => `<button type="button" data-do="filter" data-arg="${v}" aria-pressed="${browse.filter === v}">${text}</button>`).join('')}</div>
       <div id="list" class="stack">${listHTML()}</div></section>`;
   }
@@ -523,9 +529,16 @@
   }
 
   function languages() {
-    return `<section class="stack"><h1>Choose a language</h1><small>All courses teach from English. Progress is kept per language.</small>
-      <div class="langs">${langs.map((l) => `<button class="btn${l.code === state.lang ? ' on' : ''}" data-do="lang" data-arg="${l.code}">
-        <span>${l.name}</span><small lang="${l.tts}">${l.native}</small><small>${fmt(l.n)} sentences${state.langs[l.code]?.score ? `, ${fmt(state.langs[l.code].score)} pts` : ''}</small></button>`).join('')}</div></section>`;
+    const { pairs } = catalog, bases = [...new Set(pairs.map((x) => x.b))].map(langOf).sort((x, y) => x.name.localeCompare(y.name));
+    return `<section class="stack"><h1>Choose your languages</h1>
+      ${field('I speak', `<select id="base" aria-label="I speak">${bases.map((l) => `<option value="${l.code}"${l.code === pickBase ? ' selected' : ''}>${l.name}${l.name === l.native ? '' : ` · ${l.native}`}</option>`).join('')}</select>`)}
+      <h2>I want to learn</h2>
+      <div class="langs">${pairs.filter((x) => x.b === pickBase).map((x) => {
+        const l = langOf(x.t), score = state.langs[x.t]?.score;
+        return `<button class="btn${x.t === state.lang && x.b === state.base ? ' on' : ''}" data-do="lang" data-arg="${x.t}">
+          <span>${l.name}</span><small lang="${l.tts}">${l.native}</small><small>${fmt(x.n)} sentences${score ? `, ${fmt(score)} pts` : ''}</small></button>`;
+      }).join('')}</div>
+      <small>${fmt(pairs.length)} language pairs in all. Progress is kept per language you learn and carries over when you change the language you speak. Menus stay in English.</small></section>`;
   }
 
   function options() {
@@ -646,7 +659,7 @@
     },
     async lang(code) {
       round = q = null;
-      try { await setLang(code); } catch { return toast('That deck did not load. Check your connection and try again.'); }
+      try { await setLang(code, pickBase); } catch { return toast('That deck did not load. Check your connection and try again.'); }
       if (location.hash === '#home') route(); else location.hash = 'home';
     },
     copy() {
@@ -661,7 +674,7 @@
         state = { ...defaults(), ...data, board: state.board };
         round = q = null;
         applyTheme();
-        await setLang(state.lang);
+        await setLang(state.lang, state.base);
         route();
         toast('Progress restored');
       } catch {
@@ -670,7 +683,7 @@
     },
     reset(_, el) {
       if (!el.dataset.armed) { el.dataset.armed = 1; el.textContent = 'Tap again to erase everything'; return; }
-      state = { ...defaults(), lang: state.lang, theme: state.theme, intro: false };
+      state = { ...defaults(), lang: state.lang, base: state.base, theme: state.theme, intro: false };
       round = q = null;
       save();
       route();
@@ -692,6 +705,7 @@
     else if (e.target.id === 'search') { browse.text = e.target.value; refresh(); }
   });
   view.addEventListener('change', (e) => {
+    if (e.target.id === 'base') { pickBase = e.target.value; route(); }
     if (e.target.id !== 'voice') return;
     state.voices[meta.code] = e.target.value;
     save();
@@ -725,8 +739,8 @@
 
   (async () => {
     applyTheme();
-    langs = await (await fetch('data/langs.json')).json();
-    await setLang(state.lang);
+    catalog = await (await fetch('data/langs.json')).json();
+    await setLang(state.lang, state.base);
     publishScore();
     route();
   })().catch(() => {

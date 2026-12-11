@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// Builds the per-language cloze decks in web/data from Tatoeba sentence pairs.
+// Builds the cloze decks in web/data from Tatoeba sentence pairs: one deck per (language learned, language spoken).
 //
 //   node build_data.mjs pairs <dir> [--freq <dir>]
-//       <dir> holds Tatoeba Challenge test sets named "<a>-<b>.txt" (one of a/b is eng),
-//       tab-separated: lang1, lang2, sentence1, sentence2.
+//       <dir> holds Tatoeba Challenge test sets named "<a>-<b>.txt", tab-separated:
+//       lang1, lang2, sentence1, sentence2. Every file yields two decks, one per direction.
 //
-//   node build_data.mjs exports <lang> <sentences.tsv> <links.tsv> [sentences_with_audio.tsv] [--freq <dir>]
+//   node build_data.mjs exports <learn> <speak> <sentences.tsv> <links.tsv> [sentences_with_audio.tsv] [--freq <dir>]
 //       Official Tatoeba exports (downloads.tatoeba.org): sentences = id, lang, text;
 //       links = id, translation id; audio = sentence id, audio id, ...
 //       Records then carry real Tatoeba sentence ids and audio ids for native recordings.
@@ -15,13 +15,19 @@
 //   by their frequency within the given sentences.
 import { createReadStream, readdirSync, readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { createInterface } from 'node:readline';
+import { availableParallelism } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 
-const OUT = resolve(dirname(fileURLToPath(import.meta.url)), '../web/data');
-const CAP = 5000, FAST_TRACK = 3000, MIN_COVERAGE = 0.7;
+const SELF = fileURLToPath(import.meta.url);
+const OUT = resolve(dirname(SELF), '../web/data');
+const MIN_DECK = 300, MIN_COVERAGE = 0.7;
+// Decks taught from English are the large ones; every other pair gets one sentence per word.
+const sizeFor = (base) => (base === 'eng' ? { cap: 5000, fastTrack: 3000 } : { cap: 1500, fastTrack: 1500 });
 // code: [English name, native name, speech locale, FrequencyWords code, corpus language tag if it differs]
 const LANGS = {
+  eng: ['English', 'English', 'en-US', 'en'],
   spa: ['Spanish', 'Español', 'es-ES', 'es'], fra: ['French', 'Français', 'fr-FR', 'fr'], deu: ['German', 'Deutsch', 'de-DE', 'de'],
   ita: ['Italian', 'Italiano', 'it-IT', 'it'], por: ['Portuguese', 'Português', 'pt-BR', 'pt_br'], nld: ['Dutch', 'Nederlands', 'nl-NL', 'nl'],
   swe: ['Swedish', 'Svenska', 'sv-SE', 'sv'], dan: ['Danish', 'Dansk', 'da-DK', 'da'], nor: ['Norwegian', 'Norsk', 'nb-NO', 'no', 'nob'],
@@ -37,6 +43,7 @@ const NAMES = new Set(['tom', 'toms', 'mary', 'marys', 'maria', 'maría', 'marie
 const WORD = /^[\p{L}\p{M}'’-]+$/u;
 const HAN = /\p{Script=Han}/u;
 const UNSPACED = new Set(['jpn', 'zho']);
+const tagOf = (lang) => LANGS[lang][4] ?? lang;
 
 const lines = (path) => createInterface({ input: createReadStream(path), crlfDelay: Infinity });
 
@@ -46,17 +53,23 @@ const fnv1a = (s) => {
   return h >>> 0;
 };
 
+const freqCache = new Map();
 function readFreq(dir, lang) {
+  if (freqCache.has(lang)) return freqCache.get(lang);
   const path = dir && LANGS[lang][3] && join(dir, `${LANGS[lang][3]}.txt`);
-  if (!path || !existsSync(path)) return null;
-  return new Map(readFileSync(path, 'utf8').split('\n').filter(Boolean).map((line, i) => [line.slice(0, line.indexOf(' ')), i + 1]));
+  const freq = path && existsSync(path)
+    ? new Map(readFileSync(path, 'utf8').split('\n').filter(Boolean).map((line, i) => [line.slice(0, line.indexOf(' ')), i + 1]))
+    : null;
+  freqCache.set(lang, freq);
+  return freq;
 }
 
 /**
- * pairs: iterable of {id?, text, en, audio?}; freq: Map word → rank from a frequency list, or null.
- * Returns deck records [id, text, en, start, len, rank, audio?] and where the ranks came from.
+ * pairs: iterable of {id?, text, tr, audio?} (sentence in the language learned, its translation);
+ * freq: Map word → rank from a frequency list, or null.
+ * Returns deck records [id, text, translation, start, len, rank, audio?] and where the ranks came from.
  */
-function buildDeck(lang, pairs, freq) {
+function buildDeck(lang, pairs, freq, { cap, fastTrack }) {
   const seg = new Intl.Segmenter(LANGS[lang][2], { granularity: 'word' });
   const unspaced = UNSPACED.has(lang);
   const count = new Map(), capMid = new Map(), lower = new Map(), sentences = new Map();
@@ -84,7 +97,7 @@ function buildDeck(lang, pairs, freq) {
 
   for (const s of sentences.values()) {
     const size = unspaced ? s.text.length : s.tokens.length;
-    if (size < (unspaced ? 6 : 3) || size > (unspaced ? 40 : 12) || s.text.length > 80 || s.en.length > 100) continue;
+    if (size < (unspaced ? 6 : 3) || size > (unspaced ? 40 : 12) || s.text.length > 80 || s.tr.length > 100) continue;
     let best;
     for (const t of s.tokens) {
       const r = rank.get(t.key);
@@ -93,7 +106,7 @@ function buildDeck(lang, pairs, freq) {
     }
     if (!best) continue;
     const g = groups.get(best.key) ?? groups.set(best.key, []).get(best.key);
-    g.push([s.id ?? fnv1a(s.text), s.text, s.en, best.index, best.len, best.r, ...(s.audio ? [s.audio] : [])]);
+    g.push([s.id ?? fnv1a(s.text), s.text, s.tr, best.index, best.len, best.r, ...(s.audio ? [s.audio] : [])]);
   }
 
   // Round-robin over words in frequency order: round 0 (one sentence per word) is the Fast Track,
@@ -102,9 +115,9 @@ function buildDeck(lang, pairs, freq) {
   for (const g of ordered) g.sort((a, b) => a[1].length - b[1].length);
   const deck = [], seen = new Set();
   let ft = 0;
-  for (let round = 0; deck.length < CAP && ordered.some((g) => g.length > round); round++) {
+  for (let round = 0; deck.length < cap && ordered.some((g) => g.length > round); round++) {
     for (const g of ordered) {
-      if (deck.length >= (round ? CAP : FAST_TRACK)) break;
+      if (deck.length >= (round ? cap : fastTrack)) break;
       const rec = g[round];
       if (!rec || seen.has(rec[0])) continue;
       seen.add(rec[0]);
@@ -115,41 +128,63 @@ function buildDeck(lang, pairs, freq) {
   return { deck, ft, ranks: listed ? 'list' : 'deck' };
 }
 
-function write(lang, { deck, ft, ranks }, ids) {
+/** Writes one deck file and returns its manifest entry. */
+function writeDeck(lang, base, pairs, freqDir, ids) {
+  const { deck, ft, ranks } = buildDeck(lang, pairs, readFreq(freqDir, lang), sizeFor(base));
+  if (!ids && deck.length < MIN_DECK) return null;
   mkdirSync(OUT, { recursive: true });
-  writeFileSync(join(OUT, `${lang}.json`), `[\n${deck.map((r) => JSON.stringify(r)).join(',\n')}\n]\n`);
-  const manifestPath = join(OUT, 'langs.json');
-  const manifest = existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, 'utf8')) : [];
-  const [name, native, tts] = LANGS[lang];
-  const entry = { code: lang, name, native, tts, n: deck.length, ft, ids, ranks };
-  const at = manifest.findIndex((m) => m.code === lang);
-  if (at < 0) manifest.push(entry); else manifest[at] = entry;
-  manifest.sort((a, b) => a.name.localeCompare(b.name));
-  writeFileSync(manifestPath, `[\n${manifest.map((m) => JSON.stringify(m)).join(',\n')}\n]\n`);
-  console.log(`${lang}: ${deck.length} sentences, ${ft} fast-track words, ranks from ${ranks}`);
+  writeFileSync(join(OUT, `${lang}-${base}.json`), `[\n${deck.map((r) => JSON.stringify(r)).join(',\n')}\n]\n`);
+  return { t: lang, b: base, n: deck.length, ft, ids, ranks };
+}
+
+/** Merges deck entries into web/data/langs.json: { langs: {code: [name, native, speech locale]}, pairs: [...] }. */
+function writeManifest(entries, replaceAll) {
+  const path = join(OUT, 'langs.json');
+  const old = !replaceAll && existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')).pairs : [];
+  const pairs = new Map([...old, ...entries].map((e) => [`${e.t}-${e.b}`, e]));
+  const sorted = [...pairs.values()].sort((x, y) => LANGS[x.t][0].localeCompare(LANGS[y.t][0]) || LANGS[x.b][0].localeCompare(LANGS[y.b][0]));
+  const langs = Object.fromEntries(Object.entries(LANGS).map(([code, [name, native, tts]]) => [code, [name, native, tts]]));
+  writeFileSync(path, `{"langs":${JSON.stringify(langs)},\n"pairs":[\n${sorted.map((e) => JSON.stringify(e)).join(',\n')}\n]}\n`);
+  console.log(`${sorted.length} decks, ${fmtMb(sorted)} sentences in total`);
+}
+const fmtMb = (pairs) => pairs.reduce((sum, e) => sum + e.n, 0).toLocaleString('en');
+
+/** Builds both directions of each given test-set file. Runs inside a worker thread. */
+async function buildFiles({ dir, files, freqDir }) {
+  const entries = [];
+  for (const file of files) {
+    const [a, b] = basename(file, '.txt').split('-'), forward = [], backward = [];
+    for await (const line of lines(join(dir, file))) {
+      const f = line.split('\t');
+      if (f.length !== 4 || f[0] !== tagOf(a) || f[1] !== tagOf(b)) continue;
+      const first = f[2].trim(), second = f[3].trim();
+      forward.push({ text: first, tr: second });
+      backward.push({ text: second, tr: first });
+    }
+    entries.push(writeDeck(a, b, forward, freqDir, false), writeDeck(b, a, backward, freqDir, false));
+  }
+  return entries.filter(Boolean);
 }
 
 async function fromPairs(freqDir, dir) {
-  for (const file of readdirSync(dir).filter((f) => /^[a-z]{3}-[a-z]{3}\.txt$/.test(f))) {
-    const codes = basename(file, '.txt').split('-');
-    const col = codes.findIndex((c) => c !== 'eng');
-    const lang = codes[col];
-    if (!LANGS[lang]) continue;
-    const pairs = [];
-    for await (const line of lines(join(dir, file))) {
-      const f = line.split('\t');
-      if (f.length === 4 && f[col] === (LANGS[lang][4] ?? lang)) pairs.push({ text: f[2 + col].trim(), en: f[3 - col].trim() });
-    }
-    write(lang, buildDeck(lang, pairs, readFreq(freqDir, lang)), false);
-  }
+  const files = readdirSync(dir).filter((f) => {
+    const [a, b] = basename(f, '.txt').split('-');
+    return f.endsWith('.txt') && LANGS[a] && LANGS[b] && a !== b;
+  });
+  const workers = Math.min(availableParallelism(), files.length);
+  const shares = Array.from({ length: workers }, (_, k) => files.filter((_, i) => i % workers === k));
+  const results = await Promise.all(shares.map((share) => new Promise((done, fail) => {
+    new Worker(SELF, { workerData: { dir, files: share, freqDir } }).once('message', done).once('error', fail);
+  })));
+  writeManifest(results.flat(), true);
 }
 
-async function fromExports(freqDir, lang, sentencesPath, linksPath, audioPath) {
-  if (!LANGS[lang]) throw new Error(`Unknown language "${lang}". Known: ${Object.keys(LANGS).join(', ')}`);
-  const target = new Map(), eng = new Map(), audio = new Map(), pairs = [], linked = new Set();
+async function fromExports(freqDir, lang, base, sentencesPath, linksPath, audioPath) {
+  for (const code of [lang, base]) if (!LANGS[code]) throw new Error(`Unknown language "${code}". Known: ${Object.keys(LANGS).join(', ')}`);
+  const target = new Map(), source = new Map(), audio = new Map(), pairs = [], linked = new Set();
   for await (const line of lines(sentencesPath)) {
     const [id, l, text] = line.split('\t');
-    if (l === lang) target.set(+id, text); else if (l === 'eng') eng.set(+id, text);
+    if (l === lang) target.set(+id, text); else if (l === base) source.set(+id, text);
   }
   if (audioPath) for await (const line of lines(audioPath)) {
     const [sid, aid] = line.split('\t');
@@ -157,21 +192,24 @@ async function fromExports(freqDir, lang, sentencesPath, linksPath, audioPath) {
   }
   for await (const line of lines(linksPath)) {
     const [a, b] = line.split('\t').map(Number);
-    if (!target.has(a) || !eng.has(b) || linked.has(a)) continue;
+    if (!target.has(a) || !source.has(b) || linked.has(a)) continue;
     linked.add(a);
-    pairs.push({ id: a, text: target.get(a), en: eng.get(b), audio: audio.get(a) });
+    pairs.push({ id: a, text: target.get(a), tr: source.get(b), audio: audio.get(a) });
   }
   // Stable sort: among equally long sentences for a word, one with a native recording is picked first.
   pairs.sort((x, y) => !!y.audio - !!x.audio);
-  write(lang, buildDeck(lang, pairs, readFreq(freqDir, lang)), true);
+  writeManifest([writeDeck(lang, base, pairs, freqDir, true)], false);
 }
 
-const argv = process.argv.slice(2), flag = argv.indexOf('--freq');
-const freqDir = flag < 0 ? null : argv.splice(flag, 2)[1];
-const [mode, ...args] = argv;
-if (mode === 'pairs' && args.length === 1) await fromPairs(freqDir, args[0]);
-else if (mode === 'exports' && args.length >= 3 && args.length <= 4) await fromExports(freqDir, ...args);
+if (!isMainThread) parentPort.postMessage(await buildFiles(workerData));
 else {
-  console.error('usage: build_data.mjs pairs <dir> [--freq <dir>] | exports <lang> <sentences.tsv> <links.tsv> [audio.tsv] [--freq <dir>]');
-  process.exit(1);
+  const argv = process.argv.slice(2), flag = argv.indexOf('--freq');
+  const freqDir = flag < 0 ? null : argv.splice(flag, 2)[1];
+  const [mode, ...args] = argv;
+  if (mode === 'pairs' && args.length === 1) await fromPairs(freqDir, args[0]);
+  else if (mode === 'exports' && args.length >= 4 && args.length <= 5) await fromExports(freqDir, ...args);
+  else {
+    console.error('usage: build_data.mjs pairs <dir> [--freq <dir>] | exports <learn> <speak> <sentences.tsv> <links.tsv> [audio.tsv] [--freq <dir>]');
+    process.exit(1);
+  }
 }

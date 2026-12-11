@@ -5,7 +5,8 @@ One codebase: a static web app in `web/`, wrapped unchanged by the Android app i
 
 ## What it does
 
-- 25 languages taught from English, up to 5,000 Tatoeba sentence pairs each.
+- 26 languages in 393 pairs: choose the language you speak and the one you learn. Decks taught from
+  English hold up to 5,000 Tatoeba sentence pairs, every other pair up to 1,500. Menus are in English.
 - The missing word is the rarest word of each sentence, ranked by film and TV subtitle frequency
   (FrequencyWords). Collections: Fluency Fast Track, 100 / 500 / 1,000 / 2,000 / 3,000 / 5,000 Most Common
   Words, Random, Favorites.
@@ -47,7 +48,7 @@ WebView from a private https origin, and bridges Android text-to-speech to the p
 
 ## Sentence data
 
-`web/data/<lang>.json` holds records `[id, sentence, translation, gapStart, gapLength, wordRank, audioId?]`.
+`web/data/<learn>-<speak>.json` holds records `[id, sentence, translation, gapStart, gapLength, wordRank, audioId?]`.
 The bundled decks were built from the Tatoeba Translation Challenge test sets, which carry no sentence ids,
 so they have no native recordings and use text-to-speech:
 
@@ -56,7 +57,7 @@ so they have no native recordings and use text-to-speech:
 To get real Tatoeba ids, links back to each sentence, and native audio, rebuild a language from the official
 exports at https://downloads.tatoeba.org/exports/ :
 
-    node tools/build_data.mjs exports spa sentences.csv links.csv sentences_with_audio.csv --freq <dir>
+    node tools/build_data.mjs exports spa eng sentences.csv links.csv sentences_with_audio.csv --freq <dir>
 
 `--freq` points at the 50k lists from https://github.com/hermitdave/FrequencyWords (saved as `<code>.txt`).
 Without a usable list (Japanese here) words are ranked by their frequency within the deck.
