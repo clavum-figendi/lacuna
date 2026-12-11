@@ -6,7 +6,10 @@ One codebase: a static web app in `web/`, wrapped unchanged by the Android app i
 ## What it does
 
 - 26 languages in 393 pairs: choose the language you speak and the one you learn. Decks taught from
-  English hold up to 5,000 Tatoeba sentence pairs, every other pair up to 1,500. Menus are in English.
+  English hold up to 15,000 Tatoeba sentence pairs, every other pair up to 3,000 (1.1 million in all).
+  Menus are in English.
+- Starting levels (Beginner to Expert, by word rank) skip the most common words in Fast Track and Random;
+  an unscored placement test suggests one.
 - The missing word is the rarest word of each sentence, ranked by film and TV subtitle frequency
   (FrequencyWords). Collections: Fluency Fast Track, 100 / 500 / 1,000 / 2,000 / 3,000 / 5,000 Most Common
   Words, Random, Favorites.
@@ -49,10 +52,10 @@ WebView from a private https origin, and bridges Android text-to-speech to the p
 ## Sentence data
 
 `web/data/<learn>-<speak>.json` holds records `[id, sentence, translation, gapStart, gapLength, wordRank, audioId?]`.
-The bundled decks were built from the Tatoeba Translation Challenge test sets, which carry no sentence ids,
+The bundled decks were built from the Tatoeba Translation Challenge dev and test sets (all releases), which carry no sentence ids,
 so they have no native recordings and use text-to-speech:
 
-    node tools/build_data.mjs pairs <dir with eng-spa.txt, deu-eng.txt, ...> --freq <dir with es.txt, de.txt, ...>
+    node tools/build_data.mjs pairs <dir with eng-spa/, deu-eng/, ... folders of dev and test sets> --freq <dir with es.txt, de.txt, ...>
 
 To get real Tatoeba ids, links back to each sentence, and native audio, rebuild a language from the official
 exports at https://downloads.tatoeba.org/exports/ :

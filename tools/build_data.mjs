@@ -2,8 +2,9 @@
 // Builds the cloze decks in web/data from Tatoeba sentence pairs: one deck per (language learned, language spoken).
 //
 //   node build_data.mjs pairs <dir> [--freq <dir>]
-//       <dir> holds Tatoeba Challenge test sets named "<a>-<b>.txt", tab-separated:
-//       lang1, lang2, sentence1, sentence2. Every file yields two decks, one per direction.
+//       <dir> holds one folder per language pair, "<a>-<b>/", with any number of Tatoeba Challenge
+//       dev and test sets inside (.txt or .txt.gz), tab-separated: lang1, lang2, sentence1, sentence2.
+//       Their sentences are pooled and every folder yields two decks, one per direction.
 //
 //   node build_data.mjs exports <learn> <speak> <sentences.tsv> <links.tsv> [sentences_with_audio.tsv] [--freq <dir>]
 //       Official Tatoeba exports (downloads.tatoeba.org): sentences = id, lang, text;
@@ -16,7 +17,8 @@
 import { createReadStream, readdirSync, readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { availableParallelism } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { createGunzip } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 
@@ -24,7 +26,7 @@ const SELF = fileURLToPath(import.meta.url);
 const OUT = resolve(dirname(SELF), '../web/data');
 const MIN_DECK = 300, MIN_COVERAGE = 0.7;
 // Decks taught from English are the large ones; every other pair gets one sentence per word.
-const sizeFor = (base) => (base === 'eng' ? { cap: 5000, fastTrack: 3000 } : { cap: 1500, fastTrack: 1500 });
+const sizeFor = (base) => (base === 'eng' ? { cap: 15000, fastTrack: 10000 } : { cap: 3000, fastTrack: 3000 });
 // code: [English name, native name, speech locale, FrequencyWords code, corpus language tag if it differs]
 const LANGS = {
   eng: ['English', 'English', 'en-US', 'en'],
@@ -45,7 +47,10 @@ const HAN = /\p{Script=Han}/u;
 const UNSPACED = new Set(['jpn', 'zho']);
 const tagOf = (lang) => LANGS[lang][4] ?? lang;
 
-const lines = (path) => createInterface({ input: createReadStream(path), crlfDelay: Infinity });
+const lines = (path) => createInterface({
+  input: path.endsWith('.gz') ? createReadStream(path).pipe(createGunzip()) : createReadStream(path),
+  crlfDelay: Infinity,
+});
 
 const fnv1a = (s) => {
   let h = 0x811c9dc5;
@@ -106,25 +111,32 @@ function buildDeck(lang, pairs, freq, { cap, fastTrack }) {
     }
     if (!best) continue;
     const g = groups.get(best.key) ?? groups.set(best.key, []).get(best.key);
-    g.push([s.id ?? fnv1a(s.text), s.text, s.tr, best.index, best.len, best.r, ...(s.audio ? [s.audio] : [])]);
+    // A v1.1 Bulgarian sentence already used this hash for a different prompt.
+    const id = s.id ?? (lang === 'bul' && s.text === 'Фамилното ми име е Джоунс.' ? 0xffffffff : fnv1a(s.text));
+    g.push([id, s.text, s.tr, best.index, best.len, best.r, ...(s.audio ? [s.audio] : [])]);
   }
 
-  // Round-robin over words in frequency order: round 0 (one sentence per word) is the Fast Track,
-  // later rounds add further sentences for the same words until the deck is full.
+  // The Fast Track comes first: one sentence (the shortest) for each of the most common words. The rest
+  // of the deck is filled round-robin, every word giving its next unused sentence, most common words first.
   const ordered = [...groups.values()].sort((a, b) => a[0][5] - b[0][5]);
   for (const g of ordered) g.sort((a, b) => a[1].length - b[1].length);
-  const deck = [], seen = new Set();
-  let ft = 0;
-  for (let round = 0; deck.length < cap && ordered.some((g) => g.length > round); round++) {
-    for (const g of ordered) {
-      if (deck.length >= (round ? cap : fastTrack)) break;
-      const rec = g[round];
-      if (!rec || seen.has(rec[0])) continue;
+  const deck = [], seen = new Set(), cursor = new Uint32Array(ordered.length);
+  const take = (limit) => {
+    let added = false;
+    for (let i = 0; i < ordered.length && deck.length < limit; i++) {
+      const rec = ordered[i][cursor[i]];
+      if (!rec) continue;
+      cursor[i]++;
+      added = true;
+      if (seen.has(rec[0])) continue;
       seen.add(rec[0]);
       deck.push(rec);
     }
-    if (round === 0) ft = deck.length;
-  }
+    return added;
+  };
+  take(fastTrack);
+  const ft = deck.length;
+  while (deck.length < cap && take(cap));
   return { deck, ft, ranks: listed ? 'list' : 'deck' };
 }
 
@@ -149,32 +161,34 @@ function writeManifest(entries, replaceAll) {
 }
 const fmtMb = (pairs) => pairs.reduce((sum, e) => sum + e.n, 0).toLocaleString('en');
 
-/** Builds both directions of each given test-set file. Runs inside a worker thread. */
-async function buildFiles({ dir, files, freqDir }) {
+/** Builds both directions of each given language-pair folder. Runs inside a worker thread. */
+async function buildFolders({ dir, folders, freqDir }) {
   const entries = [];
-  for (const file of files) {
-    const [a, b] = basename(file, '.txt').split('-'), forward = [], backward = [];
-    for await (const line of lines(join(dir, file))) {
-      const f = line.split('\t');
-      if (f.length !== 4 || f[0] !== tagOf(a) || f[1] !== tagOf(b)) continue;
-      const first = f[2].trim(), second = f[3].trim();
-      forward.push({ text: first, tr: second });
-      backward.push({ text: second, tr: first });
+  for (const folder of folders) {
+    const [a, b] = folder.split('-'), forward = new Map(), backward = new Map();
+    for (const file of readdirSync(join(dir, folder))) {
+      for await (const line of lines(join(dir, folder, file))) {
+        const f = line.split('\t');
+        if (f.length !== 4 || f[0] !== tagOf(a) || f[1] !== tagOf(b)) continue;
+        const first = f[2].trim(), second = f[3].trim();
+        if (!forward.has(first)) forward.set(first, { text: first, tr: second });
+        if (!backward.has(second)) backward.set(second, { text: second, tr: first });
+      }
     }
-    entries.push(writeDeck(a, b, forward, freqDir, false), writeDeck(b, a, backward, freqDir, false));
+    entries.push(writeDeck(a, b, forward.values(), freqDir, false), writeDeck(b, a, backward.values(), freqDir, false));
   }
   return entries.filter(Boolean);
 }
 
 async function fromPairs(freqDir, dir) {
-  const files = readdirSync(dir).filter((f) => {
-    const [a, b] = basename(f, '.txt').split('-');
-    return f.endsWith('.txt') && LANGS[a] && LANGS[b] && a !== b;
-  });
-  const workers = Math.min(availableParallelism(), files.length);
-  const shares = Array.from({ length: workers }, (_, k) => files.filter((_, i) => i % workers === k));
+  const folders = readdirSync(dir, { withFileTypes: true }).filter((d) => {
+    const [a, b] = d.name.split('-');
+    return d.isDirectory() && LANGS[a] && LANGS[b] && a !== b;
+  }).map((d) => d.name);
+  const workers = Math.min(availableParallelism(), folders.length);
+  const shares = Array.from({ length: workers }, (_, k) => folders.filter((_, i) => i % workers === k));
   const results = await Promise.all(shares.map((share) => new Promise((done, fail) => {
-    new Worker(SELF, { workerData: { dir, files: share, freqDir } }).once('message', done).once('error', fail);
+    new Worker(SELF, { workerData: { dir, folders: share, freqDir } }).once('message', done).once('error', fail);
   })));
   writeManifest(results.flat(), true);
 }
@@ -201,7 +215,7 @@ async function fromExports(freqDir, lang, base, sentencesPath, linksPath, audioP
   writeManifest([writeDeck(lang, base, pairs, freqDir, true)], false);
 }
 
-if (!isMainThread) parentPort.postMessage(await buildFiles(workerData));
+if (!isMainThread) parentPort.postMessage(await buildFolders(workerData));
 else {
   const argv = process.argv.slice(2), flag = argv.indexOf('--freq');
   const freqDir = flag < 0 ? null : argv.splice(flag, 2)[1];

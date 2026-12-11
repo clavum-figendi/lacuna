@@ -155,3 +155,6 @@ body.playing .bar nav, body.playing .pill { display: none; }
 .board li:not(.muted)::before { content: counter(place); font: 700 1rem var(--display); color: var(--muted); }
 .board li.muted { display: block; }
 .board li.me { background: color-mix(in srgb, var(--gap) 18%, transparent); border-radius: 8px; font-weight: 700; }
+.results.more { font-size: .92rem; }
+.results.more li { border-color: var(--line); }
+.results.more span { display: block; }

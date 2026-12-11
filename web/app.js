@@ -1,12 +1,15 @@
 'use strict';
 (() => {
-  const DAY = 864e5, INTERVALS = [1, 10, 30, 180], TIERS = [100, 500, 1000, 2000, 3000, 5000];
+  const DAY = 864e5, INTERVALS = [1, 10, 30, 180], TIERS = [100, 500, 1000, 2000, 3000, 5000, 10000, 20000];
+  // Starting levels: [name, word rank below which new sentences are skipped]
+  const LEVELS = [['Beginner', 0], ['Elementary', 500], ['Intermediate', 1500], ['Upper intermediate', 3000], ['Advanced', 6000], ['Expert', 12000]];
+  const PLACEMENT_PER_LEVEL = 3;
   const KEY = 'lacuna.v1', TATOEBA = 'https://tatoeba.org', LIST_LIMIT = 60, BOARD_LIMIT = 50, TROUBLE = 2;
   const WIKTIONARY = { nor: 'no' }; // edition per spoken language where it is not the speech locale's first two letters
   const EMPTY = { fav: 'Star a sentence after answering to add it here.', hard: 'No trouble spots yet. Sentences you miss twice land here.' };
   const defaults = () => ({
     lang: 'spa', base: 'eng', mode: 'mc', skill: 'vocab', round: 10, goal: 100, autoplay: true, rate: 1, theme: 'auto',
-    translation: 'always', lenient: false, sfx: true, intro: true, board: false, voices: {}, last: {}, langs: {},
+    translation: 'always', lenient: false, sfx: true, intro: true, board: false, voices: {}, last: {}, floors: {}, langs: {},
   });
   const TYPES = defaults();
   const BADGES = [
@@ -27,7 +30,7 @@
   const native = window.LacunaNative, synth = window.speechSynthesis, hostTheme = document.documentElement.dataset.theme;
   const view = document.getElementById('view'), toastEl = document.getElementById('toast'), player = new Audio();
 
-  let state = load(), catalog, pickBase, meta, deck, byId, words, wordAt, accents, collections, round = null, q = null;
+  let state = load(), catalog, pickBase, meta, deck, byId, byWord, words, wordAt, accents, levelSizes, collections, round = null, q = null;
   let cloud = null, board = null, boardTab = 'week', published = '', boardRequest = 0, boardLeaving = false;
   let boardWrite = Promise.resolve(), audioCtx, toastTimer, browse = { text: '', filter: 'played' };
 
@@ -44,6 +47,14 @@
   const levelOf = (score) => Math.floor(Math.sqrt(score / 100)) + 1;
   const levelFloor = (level) => 100 * (level - 1) ** 2;
   const wordOf = (r) => r[1].substr(r[3], r[4]);
+  /** The chosen starting level, lowered to the nearest one this deck still has Fast Track sentences for. */
+  const levelAt = () => {
+    const saved = state.floors?.[state.lang];
+    let i = Number.isInteger(saved) && LEVELS[saved] ? saved : 0;
+    while (i && !levelSizes[i]) i--;
+    return i;
+  };
+  const floor = () => LEVELS[levelAt()][1];
   const canSpeak = () => !!(native || synth || cloud);
   const prog = () => {
     const P = (state.langs[state.lang] ??= {});
@@ -171,27 +182,35 @@
     state.lang = meta.code;
     state.base = pickBase = pair.b;
     save();
-    // The deck lists one sentence per word in frequency order first, so insertion order is rank order.
+    // The deck lists one sentence per word in frequency order first; words that only appear later are rarer still.
     const surface = new Map(), letters = new Set();
     byId = new Map();
-    for (const r of deck) {
+    byWord = new Map();
+    levelSizes = LEVELS.map(() => 0); // Fast Track sentences left at each starting level
+    deck.forEach((r, at) => {
       const w = wordOf(r), k = w.toLowerCase();
       byId.set(r[0], r);
+      (byWord.get(k) ?? byWord.set(k, []).get(k)).push(r);
+      if (at < meta.ft) for (let i = 0; i < LEVELS.length && r[5] > LEVELS[i][1]; i++) levelSizes[i]++;
       if (!surface.has(k) || r[3]) surface.set(k, w); // prefer the mid-sentence spelling
-    }
+    });
     words = [...surface.values()];
     wordAt = new Map([...surface.keys()].map((k, i) => [k, i]));
     for (const k of surface.keys()) for (const ch of k) if (ch > '\x7f' && /\p{Script=Latin}/u.test(ch)) letters.add(ch);
     accents = [...letters].sort((a, b) => a.localeCompare(b, meta.tts));
+    const fastTrack = deck.slice(0, meta.ft), above = (list) => {
+      const min = floor(), { p } = prog();
+      return min ? list.filter((r) => r[5] > min || p[r[0]]) : list;
+    };
     collections = [
-      { id: 'ft', name: 'Fluency Fast Track', note: 'One sentence per word, most common first', items: deck.slice(0, meta.ft) },
+      { id: 'ft', name: 'Fluency Fast Track', get note() { return `One sentence per word, ${floor() ? `from word ${fmt(floor() + 1)} on` : 'most common first'}`; }, get items() { return above(fastTrack); } },
       ...[...TIERS, Infinity].map((hi, i, all) => ({
         id: `t${hi}`,
         name: hi === Infinity ? `Beyond ${fmt(TIERS.at(-1))}` : `${fmt(hi)} Most Common Words`,
         note: `Missing word ranks ${fmt((all[i - 1] ?? 0) + 1)}${hi === Infinity ? ' and rarer' : `–${fmt(hi)}`}`,
         items: deck.filter((r) => r[5] <= hi && r[5] > (all[i - 1] ?? 0)),
       })).filter((c) => c.items.length),
-      { id: 'all', name: 'Random', note: 'Every sentence, shuffled', items: deck, shuffle: true },
+      { id: 'all', name: 'Random', get note() { return floor() ? `Sentences from word ${fmt(floor() + 1)} on, shuffled` : 'Every sentence, shuffled'; }, get items() { return above(deck); }, shuffle: true },
       { id: 'hard', name: 'Trouble Spots', note: 'Sentences you have missed twice or more', personal: true, get items() { const { p } = prog(); return deck.filter((r) => p[r[0]]?.[2] >= TROUBLE); } },
       { id: 'fav', name: 'Favorites', note: 'Flat 2 points per answer', personal: true, get items() { const { fav } = prog(); return deck.filter((r) => fav[r[0]]); } },
     ];
@@ -200,7 +219,7 @@
   }
 
   function buildRound(col, review) {
-    const { p } = prog(), t = today(), size = state.round, items = col.items;
+    const { p } = prog(), t = today(), size = state.round, items = review && col.id === 'all' ? deck : col.items;
     const due = shuffle(items.filter((r) => p[r[0]]?.[1] <= t));
     if (review) return due.slice(0, size);
     const fresh = items.filter((r) => !p[r[0]]);
@@ -231,6 +250,31 @@
     ask();
     if (location.hash === '#round') route(); else location.hash = 'round';
   }
+  /** A short unscored test: a few sentences per starting level, easiest first, stopping at the first level failed. */
+  function startPlacement() {
+    const items = [], bands = [];
+    LEVELS.forEach(([, lo], i) => {
+      const hi = LEVELS[i + 1]?.[1] ?? Infinity;
+      if (!levelSizes[i]) return;
+      for (const rec of shuffle(deck.filter((r) => r[5] > lo && r[5] <= hi)).slice(0, PLACEMENT_PER_LEVEL)) { items.push(rec); bands.push(i); }
+    });
+    if (!items.length) return toast('This deck is too small for a placement test.');
+    round = { col: { id: 'placement', name: 'Placement test' }, placement: true, bands, passed: bands[0], items, i: 0, score: 0, right: 0, combo: 0, log: [], earned: [], mode: state.mode, skill: 'vocab', level: levelOf(prog().score) };
+    ask();
+    if (location.hash === '#round') route(); else location.hash = 'round';
+  }
+  /** After an answer in a placement test: true when the test is over. Passing a level takes two thirds right. */
+  function placementOver() {
+    const { bands, log, i, items } = round, band = bands[i - 1];
+    if (i < items.length && bands[i] === band) return false;
+    let size = 0, right = 0;
+    log.forEach((entry, k) => { if (bands[k] === band) { size++; right += entry.ok; } });
+    if (right * 3 < size * 2) return true;
+    let next = band + 1;
+    while (next > band && !levelSizes[next]) next--;
+    round.passed = next;
+    return i >= items.length;
+  }
   function ask() {
     const rec = round.items[round.i];
     q = { rec, answer: wordOf(rec), options: round.mode === 'mc' ? choices(rec) : null, hinted: false, done: false };
@@ -241,6 +285,13 @@
     const P = prog(), t = today(), id = q.rec[0], e = P.p[id], misses = e?.[2] ?? 0, before = P.days[t] ?? 0;
     const exact = norm(given) === norm(q.answer), ok = exact || (round.mode === 'text' && key(given) === key(q.answer));
     let pts = 0, note;
+    if (round.placement) {
+      round.right += ok;
+      round.log.push({ rec: q.rec, ok });
+      Object.assign(q, { done: true, ok, given, pts, note: 'Placement question: no points, and nothing is saved.' });
+      blip(ok);
+      return route();
+    }
     if (round.col.id === 'fav') {
       pts = ok * 2;
       note = 'Favorites score a flat 2 points and leave mastery untouched.';
@@ -272,7 +323,10 @@
     route();
   }
   function next() {
-    if (++round.i < round.items.length) ask();
+    round.i++;
+    if (round.placement) {
+      if (placementOver()) { round.items.length = round.i; stopAudio(); } else ask();
+    } else if (round.i < round.items.length) ask();
     else {
       stopAudio();
       const P = prog(), level = levelOf(P.score);
@@ -302,6 +356,10 @@
     ? `<a href="${TATOEBA}/sentences/show/${rec[0]}" target="_blank" rel="noopener">Tatoeba #${rec[0]}</a>`
     : `<a href="${TATOEBA}/en/sentences/search?query=${encodeURIComponent(`"${rec[1]}"`)}" target="_blank" rel="noopener">Find on Tatoeba</a>`);
 
+  /** Up to two other deck sentences that use the same missing word. */
+  const examples = (rec) => byWord.get(wordOf(rec).toLowerCase()).filter((r) => r !== rec).slice(0, 2).map((r) =>
+    `<li><span dir="auto" lang="${meta.tts}">${marked(r, '')}</span><small dir="auto" lang="${meta.base.tts}">${esc(r[2])}</small></li>`).join('');
+
   function collectionRow(c) {
     const { p } = prog(), t = today(), items = c.items, n = items.length;
     let played = 0, mastered = 0, due = 0;
@@ -322,8 +380,11 @@
   function home() {
     const P = prog(), t = today(), level = levelOf(P.score), lo = levelFloor(level), hi = levelFloor(level + 1), pts = P.days[t] ?? 0;
     const current = collections.find((c) => c.id === state.last[state.lang]) ?? collections[0];
-    let due = 0;
-    for (const id in P.p) due += P.p[id][1] <= t;
+    let due = 0, mastered = 0;
+    for (const r of deck) {
+      const e = P.p[r[0]];
+      if (e) { due += e[1] <= t; mastered += e[0] === 4; }
+    }
     return `${state.intro ? `<section class="card stack intro">
         <h2>How Lacuna works</h2>
         <p>Each sentence has one word missing. Pick it or type it, hear the sentence, and earn points. Sentences you get right come back after 1, 10, 30 and 180 days until they stick.</p>
@@ -343,18 +404,35 @@
         ${tile('Day streak', streak(P.days), false)}
         ${tile(`of ${fmt(state.goal)} points today`, fmt(pts), false, `<div class="meter thin"><i class="${pts >= state.goal ? 'gold' : ''}" style="width:${pct(pts, state.goal)}%"></i></div>`)}
         ${tile('Ready for review', fmt(due), due)}
-        ${tile('Sentences mastered', fmt(masteredCount(P)))}
+        ${tile('Sentences mastered', fmt(mastered))}
       </section>
       <section class="card stack">
         ${field('Answer by', seg('mode', 'Answer by', [['mc', 'Multiple choice · 4 pts'], ['text', 'Typing · 8 pts']]))}
         ${field('Skill', seg('skill', 'Skill', [['vocab', 'Vocabulary'], ['listen', 'Listening', !canSpeak()]]))}
+        ${field('Start new words at', `<select id="level" aria-label="Starting level">${LEVELS.map(([name, lo], i) =>
+          `<option value="${i}"${i === levelAt() ? ' selected' : ''}${levelSizes[i] ? '' : ' disabled'}>${name} · word ${fmt(lo + 1)}+</option>`).join('')}</select>`)}
+        <div class="row spread"><small>Higher levels skip the most common words in Fast Track and Random.</small><button class="btn small" data-do="placement">Find my level</button></div>
       </section>
       <section class="card stack"><h2>Collections</h2>${collections.map(collectionRow).join('')}</section>
       <small>Sentences and translations come from <a href="${TATOEBA}" target="_blank" rel="noopener">Tatoeba</a> (CC BY 2.0 FR). ${meta.ranks === 'list'
         ? 'Word ranks follow film and TV subtitle frequency (FrequencyWords, from OpenSubtitles).' : 'Word ranks are counted within this deck.'}</small>`;
   }
 
+  function placementSummary() {
+    const [name, lo] = LEVELS[round.passed];
+    return `<section class="card stack pop">
+        <h1>Your level: ${name}</h1>
+        <p>${round.passed ? `You handled the words up to rank ${fmt(lo)}. Starting at ${name} skips them in Fast Track and Random.` : 'Start with the most common words. Retake the test whenever they feel easy.'} You answered ${round.right} of ${round.log.length} correctly; nothing from this test was saved.</p>
+        <div class="row">
+          <button class="btn go" data-do="level" data-arg="${round.passed}" data-focus>Start at ${name}</button>
+          <button class="btn" data-do="quit">Keep ${LEVELS[levelAt()][0]}</button>
+        </div>
+      </section>
+      <ul class="results">${round.log.map(({ rec, ok }) =>
+        `<li class="${ok ? '' : 'bad'}"><p dir="auto" lang="${meta.tts}">${marked(rec, ok ? 'ok' : 'bad')}</p><small dir="auto" lang="${meta.base.tts}">${esc(rec[2])}</small></li>`).join('')}</ul>`;
+  }
   function summary() {
+    if (round.placement) return placementSummary();
     const n = round.log.length, P = prog(), level = levelOf(P.score), pts = P.days[today()] ?? 0;
     return `<section class="card stack pop">
         <h1>${round.right === n ? 'Perfect round' : round.right >= n * 0.7 ? 'Round complete' : 'Round done, more to learn'}</h1>
@@ -387,16 +465,17 @@
     const controls = q.done
       ? `${options || ''}
          <div class="verdict ${q.ok ? 'ok' : 'bad'} pop" role="status">
-           <strong>${q.ok ? `Correct, +${q.pts}` : 'Not quite'}</strong>
+           <strong>${!q.ok ? 'Not quite' : round.placement ? 'Correct' : `Correct, +${q.pts}`}</strong>
            ${q.ok || q.options || !q.given ? '' : `<span>You typed <s>${esc(q.given)}</s>.</span>`}
            <div>${esc(q.note)}</div>
            <small><b lang="${meta.tts}">${esc(q.answer)}</b> is word ${fmt(rank)} by frequency.
              <a href="https://${WIKTIONARY[meta.base.code] ?? meta.base.tts.slice(0, 2)}.wiktionary.org/wiki/${encodeURIComponent(q.answer.toLowerCase())}" target="_blank" rel="noopener">Look it up</a> · ${lookup(rec)}</small>
          </div>
+         ${examples(rec) && `<ul class="results more"><li class="new"><small>More with <b lang="${meta.tts}">${esc(q.answer.toLowerCase())}</b></small></li>${examples(rec)}</ul>`}
          <div class="row">
            ${speech ? `<button type="button" class="btn small" data-do="say" data-arg="${id}">Listen</button>` : ''}
-           <button type="button" class="btn small${P.fav[id] ? ' on' : ''}" data-do="fav" data-arg="${id}" aria-pressed="${!!P.fav[id]}">${P.fav[id] ? '★ Favorite' : '☆ Favorite'}</button>
-           <button type="button" class="btn small" data-do="known" data-arg="${id}"${P.p[id]?.[0] === 4 ? ' disabled' : ''}>I know this</button>
+           ${round.placement ? '' : `<button type="button" class="btn small${P.fav[id] ? ' on' : ''}" data-do="fav" data-arg="${id}" aria-pressed="${!!P.fav[id]}">${P.fav[id] ? '★ Favorite' : '☆ Favorite'}</button>`}
+           ${round.placement ? '' : `<button type="button" class="btn small" data-do="known" data-arg="${id}"${P.p[id]?.[0] === 4 ? ' disabled' : ''}>I know this</button>`}
          </div>
          <div class="dock"><button type="button" class="btn go" data-do="next" data-focus>${round.i + 1 < round.items.length ? 'Next sentence' : 'Finish round'}</button></div>`
       : round.mode === 'text'
@@ -449,10 +528,14 @@
 
   function stats() {
     const P = prog(), t = today(), buckets = [0, 0, 0, 0, 0], soon = [0, 0, 0, 0];
-    for (const id in P.p) {
-      const [m, due] = P.p[id];
+    const learned = new Set();
+    for (const r of deck) {
+      const e = P.p[r[0]];
+      if (!e) continue;
+      const [m, due] = e;
       buckets[m]++;
       soon[due <= t ? 0 : due === t + 1 ? 1 : due <= t + 7 ? 2 : 3]++;
+      if (m >= 2) learned.add(wordOf(r).toLowerCase());
     }
     const played = buckets.reduce((a, b) => a + b), level = levelOf(P.score);
     const days = Array.from({ length: 14 }, (_, i) => t - 13 + i), points = days.map((d) => P.days[d] ?? 0);
@@ -462,6 +545,7 @@
           ${tile('Total points', fmt(P.score))}${tile('Level', level)}${tile('Day streak', streak(P.days))}
           ${tile('Best day', fmt(Math.max(0, ...Object.values(P.days))))}${tile('Sentences played', fmt(played))}
           ${tile('Answers correct', P.seen ? `${Math.round(pct(P.right, P.seen))}%` : '–')}
+          ${tile('Words at 50% or more', fmt(learned.size))}${tile('Starting level', LEVELS[levelAt()][0])}
         </div></section>
       <section class="card stack"><h2>Points per day</h2>
         <div class="days" role="img" aria-label="Points per day for the last 14 days">${points.map((v) =>
@@ -606,6 +690,13 @@
     quit() { round = q = null; if (location.hash === '#home') route(); else location.hash = 'home'; },
     filter(v) { browse.filter = v; route(); },
     reveal: () => answer(''),
+    placement: startPlacement,
+    level(i) {
+      state.floors = { ...state.floors, [state.lang]: +i };
+      round = q = null;
+      save();
+      if (location.hash === '#home') route(); else location.hash = 'home';
+    },
     board(v) { boardTab = v; route(); },
     join() { state.board = true; save(); publishScore(); route(); },
     async leave() {
@@ -706,6 +797,7 @@
   });
   view.addEventListener('change', (e) => {
     if (e.target.id === 'base') { pickBase = e.target.value; route(); }
+    if (e.target.id === 'level') actions.level(e.target.value);
     if (e.target.id !== 'voice') return;
     state.voices[meta.code] = e.target.value;
     save();
