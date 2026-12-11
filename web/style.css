@@ -149,3 +149,9 @@ body.playing .bar nav, body.playing .pill { display: none; }
 @keyframes shake { 20%, 60% { transform: translateX(-5px); } 40%, 80% { transform: translateX(5px); } }
 .pop, .stage.right b.gap { animation: pop .22s ease-out; }
 .stage.wrong b.gap { animation: shake .3s; }
+.confetti { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 9; }
+.board { list-style: none; margin: 0; padding: 0; counter-reset: place; display: flex; flex-direction: column; }
+.board li { counter-increment: place; display: grid; grid-template-columns: 2.2em 1fr auto auto; gap: 10px; align-items: baseline; padding: 9px 4px; border-top: 1px solid var(--line); }
+.board li:not(.muted)::before { content: counter(place); font: 700 1rem var(--display); color: var(--muted); }
+.board li.muted { display: block; }
+.board li.me { background: color-mix(in srgb, var(--gap) 18%, transparent); border-radius: 8px; font-weight: 700; }

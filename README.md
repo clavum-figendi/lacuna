@@ -19,7 +19,8 @@ One codebase: a static web app in `web/`, wrapped unchanged by the Android app i
   with per-sentence reset, per-language progress, backup and restore.
 - Installable and usable offline: a service worker caches the app and every deck you have opened.
 
-Not included: accounts, sync and leaderboards, which need a server.
+- Trouble Spots collects sentences missed twice or more. Typing rounds offer “Show answer,” which counts as a miss.
+- An opt-in weekly and all-time leaderboard is available only on a Claude-hosted copy that provides shared storage and viewer identity. GitHub Pages and Android have no leaderboard, accounts, or sync.
 
 ## Install
 
@@ -30,7 +31,8 @@ Not included: accounts, sync and leaderboards, which need a server.
 
 ## Web app
 
-No build step. Serve `web/` from any static host:
+No build step. GitHub Actions publishes `web/` to GitHub Pages when web files change on `main`.
+To preview locally, serve `web/` from any static host:
 
     npx serve web
 

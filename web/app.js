@@ -1,10 +1,11 @@
 'use strict';
 (() => {
   const DAY = 864e5, INTERVALS = [1, 10, 30, 180], TIERS = [100, 500, 1000, 2000, 3000, 5000];
-  const KEY = 'lacuna.v1', TATOEBA = 'https://tatoeba.org', LIST_LIMIT = 60;
+  const KEY = 'lacuna.v1', TATOEBA = 'https://tatoeba.org', LIST_LIMIT = 60, BOARD_LIMIT = 50, TROUBLE = 2;
+  const EMPTY = { fav: 'Star a sentence after answering to add it here.', hard: 'No trouble spots yet. Sentences you miss twice land here.' };
   const defaults = () => ({
     lang: 'spa', mode: 'mc', skill: 'vocab', round: 10, goal: 100, autoplay: true, rate: 1, theme: 'auto',
-    translation: 'always', lenient: false, sfx: true, intro: true, voices: {}, last: {}, langs: {},
+    translation: 'always', lenient: false, sfx: true, intro: true, board: false, voices: {}, last: {}, langs: {},
   });
   const TYPES = defaults();
   const BADGES = [
@@ -26,7 +27,8 @@
   const view = document.getElementById('view'), toastEl = document.getElementById('toast'), player = new Audio();
 
   let state = load(), langs, meta, deck, byId, words, wordAt, accents, collections, round = null, q = null;
-  let cloud = null, audioCtx, toastTimer, browse = { text: '', filter: 'played' };
+  let cloud = null, board = null, boardTab = 'week', published = '', boardRequest = 0, boardLeaving = false;
+  let boardWrite = Promise.resolve(), audioCtx, toastTimer, browse = { text: '', filter: 'played' };
 
   // ---------- helpers ----------
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -37,6 +39,7 @@
   const fold = (s) => norm(s).normalize('NFD').replace(/\p{M}/gu, '');
   const key = (s) => (state.lenient ? fold(s) : norm(s));
   const today = () => Math.floor((Date.now() - new Date().getTimezoneOffset() * 6e4) / DAY);
+  const weekOf = (day) => Math.floor((day + 3) / 7); // weeks run Monday to Sunday
   const levelOf = (score) => Math.floor(Math.sqrt(score / 100)) + 1;
   const levelFloor = (level) => 100 * (level - 1) ** 2;
   const wordOf = (r) => r[1].substr(r[3], r[4]);
@@ -79,6 +82,31 @@
   function applyTheme() {
     const theme = state.theme === 'auto' ? hostTheme : state.theme;
     if (theme) document.documentElement.dataset.theme = theme; else delete document.documentElement.dataset.theme;
+  }
+
+  function celebrate() {
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const canvas = document.body.appendChild(document.createElement('canvas')), ctx = canvas.getContext('2d');
+    const w = (canvas.width = innerWidth), h = (canvas.height = innerHeight), colors = ['#ffb81f', '#3538cd', '#8f95ff', '#0f7a52', '#ffffff'];
+    const bits = Array.from({ length: 110 }, (_, i) => ({
+      x: w / 2, y: h * 0.35, vx: (Math.random() - 0.5) * 16, vy: -Math.random() * 14 - 4, size: 4 + Math.random() * 6, color: colors[i % colors.length],
+    }));
+    const born = performance.now(), life = 1800;
+    canvas.className = 'confetti';
+    (function frame(now) {
+      const age = now - born;
+      if (age > life) return canvas.remove();
+      ctx.clearRect(0, 0, w, h);
+      ctx.globalAlpha = Math.min(1, (life - age) / 500);
+      for (const b of bits) {
+        b.x += b.vx;
+        b.y += b.vy;
+        b.vy += 0.45;
+        ctx.fillStyle = b.color;
+        ctx.fillRect(b.x, b.y, b.size, b.size * 0.6);
+      }
+      requestAnimationFrame(frame);
+    })(born);
   }
 
   // ---------- audio ----------
@@ -158,7 +186,8 @@
         items: deck.filter((r) => r[5] <= hi && r[5] > (all[i - 1] ?? 0)),
       })).filter((c) => c.items.length),
       { id: 'all', name: 'Random', note: 'Every sentence, shuffled', items: deck, shuffle: true },
-      { id: 'fav', name: 'Favorites', note: 'Flat 2 points per answer', get items() { const { fav } = prog(); return deck.filter((r) => fav[r[0]]); } },
+      { id: 'hard', name: 'Trouble Spots', note: 'Sentences you have missed twice or more', personal: true, get items() { const { p } = prog(); return deck.filter((r) => p[r[0]]?.[2] >= TROUBLE); } },
+      { id: 'fav', name: 'Favorites', note: 'Flat 2 points per answer', personal: true, get items() { const { fav } = prog(); return deck.filter((r) => fav[r[0]]); } },
     ];
     browse.text = '';
     document.getElementById('lang-pill').textContent = meta.name;
@@ -190,8 +219,8 @@
   // ---------- game ----------
   function start(id, review) {
     const col = collections.find((c) => c.id === id) ?? collections[0], items = buildRound(col, review);
-    if (!items.length) return toast(col.id === 'fav' ? 'Star a sentence after answering to add it here.' : 'Nothing to play here yet.');
-    if (!review && col.id !== 'fav') state.last[state.lang] = col.id;
+    if (!items.length) return toast(EMPTY[col.id] ?? 'Nothing to play here yet.');
+    if (!review && !col.personal) state.last[state.lang] = col.id;
     round = { col, items, i: 0, score: 0, right: 0, combo: 0, log: [], earned: [], mode: state.mode, skill: canSpeak() ? state.skill : 'vocab', level: levelOf(prog().score) };
     ask();
     if (location.hash === '#round') route(); else location.hash = 'round';
@@ -203,7 +232,7 @@
   }
   function answer(given) {
     if (q.done) return;
-    const P = prog(), t = today(), id = q.rec[0], e = P.p[id], before = P.days[t] ?? 0;
+    const P = prog(), t = today(), id = q.rec[0], e = P.p[id], misses = e?.[2] ?? 0, before = P.days[t] ?? 0;
     const exact = norm(given) === norm(q.answer), ok = exact || (round.mode === 'text' && key(given) === key(q.answer));
     let pts = 0, note;
     if (round.col.id === 'fav') {
@@ -213,11 +242,11 @@
       const dueNow = !e || e[1] <= t, m = dueNow ? Math.min(4, (e?.[0] ?? 0) + 1) : e[0];
       pts = (round.mode === 'text' ? 8 : 4) * m;
       if (q.hinted || !dueNow) pts = Math.ceil(pts / 2);
-      if (dueNow) P.p[id] = [m, t + INTERVALS[m - 1]];
+      if (dueNow) P.p[id] = [m, t + INTERVALS[m - 1], misses];
       note = `${m * 25}% mastered. ${dueNow ? `Next review in ${plural(INTERVALS[m - 1], 'day')}.` : 'Reviewed early, so half points.'}${q.hinted ? ' Hint used, so half points.' : ''}`;
     } else {
-      P.p[id] = [0, t];
-      note = 'Back to 0% mastered. It is ready for review right away.';
+      P.p[id] = [0, t, misses + 1];
+      note = `Back to 0% mastered. It is ready for review right away.${misses + 1 === TROUBLE ? ' Added to Trouble Spots.' : ''}`;
     }
     if (ok && !exact) note = `Mind the accents: ${q.answer}. ${note}`;
     P.score += pts;
@@ -245,7 +274,9 @@
       round.earned = BADGES.filter(([id, , , test]) => !P.badges.includes(id) && test(P));
       P.badges.push(...round.earned.map(([id]) => id));
       save();
+      publishScore();
       if (level > round.level) toast(`Level up! You reached level ${level}.`);
+      if (level > round.level || round.earned.length || round.right === round.items.length) celebrate();
     }
     route();
   }
@@ -351,7 +382,7 @@
       ? `${options || ''}
          <div class="verdict ${q.ok ? 'ok' : 'bad'} pop" role="status">
            <strong>${q.ok ? `Correct, +${q.pts}` : 'Not quite'}</strong>
-           ${q.ok || q.options ? '' : `<span>You typed <s>${esc(q.given)}</s>.</span>`}
+           ${q.ok || q.options || !q.given ? '' : `<span>You typed <s>${esc(q.given)}</s>.</span>`}
            <div>${esc(q.note)}</div>
            <small><b lang="${meta.tts}">${esc(q.answer)}</b> is word ${fmt(rank)} by frequency.
              <a href="https://en.wiktionary.org/wiki/${encodeURIComponent(q.answer.toLowerCase())}" target="_blank" rel="noopener">Look it up</a> · ${lookup(rec)}</small>
@@ -364,7 +395,7 @@
          <div class="dock"><button type="button" class="btn go" data-do="next" data-focus>${round.i + 1 < round.items.length ? 'Next sentence' : 'Finish round'}</button></div>`
       : round.mode === 'text'
         ? `${accents.length ? `<div class="keys" aria-label="Special letters">${accents.map((ch) => `<button type="button" class="btn" data-do="key" data-arg="${ch}">${ch}</button>`).join('')}</div>` : ''}
-           <div class="dock row"><button class="btn go">Check</button><button type="button" class="btn" data-do="hint">Hint, half points</button>${replay}</div>`
+           <div class="dock row"><button class="btn go">Check</button><button type="button" class="btn" data-do="hint">Hint, half points</button><button type="button" class="btn" data-do="reveal">Show answer</button>${replay}</div>`
         : `${options}${replay && `<div class="row">${replay}</div>`}`;
     return `<div class="play-top">
         <button class="btn small" data-do="quit" aria-label="Quit round">✕</button>
@@ -441,6 +472,56 @@
         <div class="badges">${BADGES.map(([id, name, how, test]) => `<div class="badge${P.badges.includes(id) || test(P) ? ' got' : ''}"><strong>${name}</strong><small>${how}</small></div>`).join('')}</div></section>`;
   }
 
+  // ---------- leaderboard (only where the host offers shared storage and viewer identity) ----------
+  function standing() {
+    const week = weekOf(today());
+    let total = 0, weekPts = 0;
+    for (const P of Object.values(state.langs)) {
+      total += P.score ?? 0;
+      for (const d in P.days ?? {}) if (weekOf(+d) === week) weekPts += P.days[d];
+    }
+    return { uid: board.id, total, week, weekPts, lang: meta.name };
+  }
+  function publishScore() {
+    if (!meta || !board || state.board !== true || boardLeaving) return;
+    const row = standing(), key = JSON.stringify(row);
+    if (key === published) return;
+    published = key;
+    boardWrite = boardWrite.then(() => board.db.doc(`scores/${board.id}`).set(row)).catch(() => {
+      if (published === key) published = '';
+    });
+  }
+  async function loadBoard() {
+    const request = ++boardRequest;
+    let html;
+    try {
+      const snap = await Promise.race([board.db.collection('scores').limit(200).get(), new Promise((_, fail) => setTimeout(fail, 10000))]);
+      const mine = standing(), field = boardTab === 'week' ? 'weekPts' : 'total';
+      const rows = [mine, ...snap.docs.map((d) => d.data()).filter((r) => typeof r?.uid === 'string' && r.uid !== mine.uid)]
+        .filter((r) => Number.isFinite(r[field]) && r[field] > 0 && (boardTab === 'all' || r.week === mine.week))
+        .sort((a, b) => b[field] - a[field]).slice(0, BOARD_LIMIT);
+      const names = rows.length ? await board.user.profiles(rows.map((r) => r.uid)) : {};
+      html = rows.map((r) => `<li class="${r.uid === mine.uid ? 'me' : ''}"><span>${esc(names[r.uid]?.name || 'Someone')}</span><small>${esc(String(r.lang ?? '').slice(0, 24))}</small><span class="num">${fmt(r[field])}</span></li>`).join('')
+        || `<li class="muted">No points ${boardTab === 'week' ? 'this week ' : ''}yet. Finish a round to post yours.</li>`;
+    } catch {
+      html = '<li class="muted">The scores did not load. Check your connection and open this page again.</li>';
+    }
+    const list = document.getElementById('board');
+    if (list && request === boardRequest) list.innerHTML = html;
+  }
+  function leaderboard() {
+    if (!board) return '<section class="card stack"><h1>Leaderboard</h1><p>The leaderboard runs on the copy of Lacuna hosted on claude.ai, among the people that page is shared with. It is not available in this copy.</p></section>';
+    if (!state.board) return `<section class="card stack"><h1>Leaderboard</h1>
+      <p>Joining shows your name, your total points and this week’s points to everyone this page is shared with. Your sentences and answers stay on this device.</p>
+      <div class="row"><button class="btn go" data-do="join">Join the leaderboard</button></div></section>`;
+    loadBoard();
+    return `<section class="card stack"><h1>Leaderboard</h1>
+      <div class="seg" role="group" aria-label="Period">${[['week', 'This week'], ['all', 'All time']].map(([v, text]) => `<button type="button" data-do="board" data-arg="${v}" aria-pressed="${boardTab === v}">${text}</button>`).join('')}</div>
+      <ol id="board" class="board"><li class="muted">Loading scores…</li></ol>
+      <small>Everyone this page is shared with can see these names and points. Points count across all your languages, weeks run Monday to Sunday, and your row updates when you finish a round.</small>
+      <div class="row"><button class="btn small" data-do="leave">Leave and remove my score</button></div></section>`;
+  }
+
   function languages() {
     return `<section class="stack"><h1>Choose a language</h1><small>All courses teach from English. Progress is kept per language.</small>
       <div class="langs">${langs.map((l) => `<button class="btn${l.code === state.lang ? ' on' : ''}" data-do="lang" data-arg="${l.code}">
@@ -471,7 +552,7 @@
       </section>
       <section class="card stack"><h2>Back up or move progress</h2>
         <small>Progress lives only in this browser or app. Copy the text below to keep a backup, or paste a backup and choose Restore.</small>
-        <textarea id="backup" aria-label="Progress backup" spellcheck="false">${esc(JSON.stringify(state))}</textarea>
+        <textarea id="backup" aria-label="Progress backup" spellcheck="false">${esc(JSON.stringify({ ...state, board: undefined }))}</textarea>
         <div class="row">
           <button class="btn" data-do="copy">Copy backup</button>
           <button class="btn" data-do="restore">Restore from text</button>
@@ -480,7 +561,7 @@
       </section>`;
   }
 
-  const routes = { home, sentences, stats, options, languages, round: playView };
+  const routes = { home, sentences, stats, leaderboard, options, languages, round: playView };
   function route() {
     const name = location.hash.slice(1), at = routes[name] && (name !== 'round' || round) ? name : 'home';
     if (at !== 'round') stopAudio();
@@ -511,6 +592,25 @@
     test: () => speak(deck[0]),
     quit() { round = q = null; if (location.hash === '#home') route(); else location.hash = 'home'; },
     filter(v) { browse.filter = v; route(); },
+    reveal: () => answer(''),
+    board(v) { boardTab = v; route(); },
+    join() { state.board = true; save(); publishScore(); route(); },
+    async leave() {
+      if (boardLeaving) return;
+      boardLeaving = true;
+      try {
+        await boardWrite;
+        await board.db.doc(`scores/${board.id}`).delete();
+        state.board = false;
+        published = '';
+        save();
+        route();
+      } catch {
+        toast('Could not remove your score. Please try again.');
+      } finally {
+        boardLeaving = false;
+      }
+    },
     hint() {
       const input = document.getElementById('answer'), a = q.answer, v = input.value;
       let i = 0;
@@ -533,7 +633,8 @@
       refresh();
     },
     known(id) {
-      prog().p[id] = [4, today() + INTERVALS[3]];
+      const { p } = prog();
+      p[id] = [4, today() + INTERVALS[3], p[id]?.[2] ?? 0];
       q.note = 'Marked 100% mastered. Next review in 180 days.';
       save();
       route();
@@ -557,7 +658,7 @@
       try {
         const data = JSON.parse(document.getElementById('backup').value);
         if (typeof data?.langs !== 'object' || !data.langs) throw new Error('missing progress');
-        state = { ...defaults(), ...data };
+        state = { ...defaults(), ...data, board: state.board };
         round = q = null;
         applyTheme();
         await setLang(state.lang);
@@ -601,14 +702,23 @@
     if (e.key >= '1' && e.key <= String(q.options.length)) answer(q.options[e.key - 1]);
   });
   addEventListener('hashchange', route);
-  synth?.addEventListener?.('voiceschanged', () => location.hash === '#options' && route());
+  synth?.addEventListener?.('voiceschanged', () => meta && location.hash === '#options' && document.activeElement?.id !== 'backup' && route());
 
-  // Hosted on claude.ai the page may be offered a Claude voice; it covers browsers without speech synthesis.
-  window.claude?.use('tts').then((voice) => {
+  // Hosted on claude.ai the page may be offered extras: a Claude voice for browsers without speech
+  // synthesis, and shared storage plus viewer identity for the leaderboard. Elsewhere these resolve to nothing.
+  const use = (name) => window.claude?.use(name) ?? Promise.resolve(null);
+  use('tts').then((voice) => {
     if (!voice) return;
     cloud = voice;
     if (meta && !round) route();
   }, () => {});
+  Promise.all([use('db'), use('user')]).then(async ([db, user]) => {
+    if (!db || !user) return;
+    board = { db, user, id: await user.id() };
+    document.getElementById('nav-board').hidden = false;
+    publishScore();
+    if (meta && location.hash === '#leaderboard') route();
+  }).catch(() => {});
   try {
     if (!native) navigator.serviceWorker?.register('sw.js').catch(() => {});
   } catch { /* service workers are refused in this frame: the app simply stays online-only */ }
@@ -617,6 +727,7 @@
     applyTheme();
     langs = await (await fetch('data/langs.json')).json();
     await setLang(state.lang);
+    publishScore();
     route();
   })().catch(() => {
     view.innerHTML = '<section class="card stack"><h1>The sentence decks did not load</h1><p>Lacuna reads its decks from the <code>data</code> folder next to this page. Serve the folder over HTTP (for example <code>npx serve web</code>) instead of opening the file directly, then reload.</p></section>';
